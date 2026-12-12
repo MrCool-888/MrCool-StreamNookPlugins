@@ -54,16 +54,25 @@ function createMobileResolver({ loadMaster, readText, notice }) {
             let initialized;
             let announced = false;
             const initialize = async () => {
-                const { master, context } = await Promise.any(['site', 'embed'].map(async context => {
-                    const master = await lookup(context);
+                const starting = new Map(['site', 'embed'].map(context => [context, lookup(context)]));
+                const { master, context } = await Promise.any([...starting].map(async ([context, pending]) => {
+                    const master = await pending;
                     if (!master) throw new Error('No public master');
                     return { master, context };
                 }));
                 if (controller.signal.aborted) return null;
                 const target = selectQuality(master, request.quality);
                 if (!target) return null;
-                const session = new PlaybackSession(master, context, lookup, controller);
-                return new MediaLane(session, target, readText);
+                starting.delete(context);
+                const session = new PlaybackSession(master, context, backup => {
+                    const pending = starting.get(backup);
+                    starting.delete(backup);
+                    return pending ?? lookup(backup);
+                }, controller);
+                const reportAds = blocking => {
+                    if (active === state && !controller.signal.aborted) notice?.setStatus?.(state, blocking);
+                };
+                return new MediaLane(session, target, readText, reportAds, { keepBackupsWarm: true });
             };
             const state = {
                 close() {
@@ -83,7 +92,9 @@ function createMobileResolver({ loadMaster, readText, notice }) {
                         const previousEdge = lane.window.lastLive;
                         const playlist = await lane.playlist(true);
                         if (active !== state || signal?.aborted) return playlist;
-                        if (!lane.hasRecentAds()) {
+                        const blocking = lane.hasRecentAds();
+                        if (playlist || blocking) notice?.setStatus?.(state, blocking);
+                        if (!blocking) {
                             announced = false;
                         } else if (!announced && playlist && lane.window.lastLive !== previousEdge) {
                             // A held playlist can return old clean segments while every feed has ads.

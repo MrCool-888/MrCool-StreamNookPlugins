@@ -1,6 +1,6 @@
 id = "community.mrcool-888.cleanfeed"
 name = "Twitch CleanFeed"
-version = "1.2.15"
+version = "1.2.16"
 author = "MrCool-888"
 tier = "C"
 description = "Filters ads from Twitch live playlists and switches to clean playback feeds on the same player."

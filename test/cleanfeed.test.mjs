@@ -67,12 +67,13 @@ test('mobile resolver announces each ad break only after the clean playlist adva
     assert.equal(selectQuality(readMaster(master('main')), 'nonsense').height, 1080, 'unsupported qualities fall back to best');
     let now = 0;
     t.mock.method(performance, 'now', () => now);
-    const shown = [], hidden = [];
+    const shown = [], hidden = [], statuses = [];
     let resolveHook;
     const dispose = createMobileResolver({
         loadMaster: async (_channel, context) => readMaster(master(context)),
         readText: async url => ({ url, text: feeds[new URL(url).pathname.slice(1, -5)] }),
-        notice: { show: owner => shown.push(owner), hide: owner => hidden.push(owner) },
+        notice: { show: owner => shown.push(owner), hide: owner => hidden.push(owner),
+            setStatus: (owner, blocking) => statuses.push({ owner, blocking }) },
     })({ playback: { registerResolver: callback => { resolveHook = callback; return () => {}; } } });
     t.after(dispose);
     const feeds = { site: media(100, 102), embed: media(100, 102), popout: AD };
@@ -82,12 +83,14 @@ test('mobile resolver announces each ad break only after the clean playlist adva
     const before = await handle.playlist(new AbortController().signal);
     assert.match(before, /live\/102\.ts/);
     assert.deepEqual(shown, []);
+    assert.deepEqual(statuses.at(-1), { owner: handle, blocking: false });
 
     feeds.site = AD;
     feeds.embed = AD;
     now += 2000;
     assert.match(await handle.playlist(), /live\/102\.ts/);
     assert.deepEqual(shown, [], 'held clean segments are insufficient');
+    assert.deepEqual(statuses.at(-1), { owner: handle, blocking: true });
 
     feeds.embed = media(101, 105, { signed: 'mobile-backup' });
     now += 2000;
@@ -114,6 +117,45 @@ test('mobile resolver announces each ad break only after the clean playlist adva
     handle.close();
     assert.deepEqual(hidden, [handle]);
     assert.equal(await handle.playlist(), null);
+});
+
+test('Android takes an advancing warmed backup when the primary playlist repeats', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const embedMaster = Promise.withResolvers();
+    const stalledPopout = Promise.withResolvers();
+    const feeds = { site: media(100, 102), embed: AD, popout: stalledPopout.promise };
+    const requests = [];
+    const masters = [];
+    let resolveHook;
+    const dispose = createMobileResolver({
+        loadMaster: async (_channel, context) => {
+            masters.push(context);
+            return context === 'embed' ? embedMaster.promise : readMaster(master(context));
+        },
+        readText: async url => {
+            const context = new URL(url).pathname.slice(1, -5);
+            requests.push(context);
+            return { url, text: await feeds[context] };
+        },
+    })({ playback: { registerResolver: callback => { resolveHook = callback; } } });
+    t.after(() => {
+        embedMaster.resolve(null);
+        stalledPopout.resolve(AD);
+        dispose();
+    });
+    const source = resolveHook({ channel: 'example', quality: 'best' });
+    assert.match(await source.playlist(), /live\/102\.ts/);
+    assert.ok(requests.includes('popout'), 'the other fallback is already warming before ads arrive');
+    assert.equal(masters.filter(context => context === 'embed').length, 1, 'reuse the in-flight startup lookup');
+
+    now = 2000;
+    feeds.embed = media(103, 105, { signed: 'advancing' });
+    embedMaster.resolve(readMaster(master('embed')));
+    const clean = await Promise.race([source.playlist(), delay(150, null)]);
+    assert.ok(clean, 'the stalled third feed does not delay an available clean backup');
+    assert.match(clean, /live\/105\.ts\?session=advancing/);
+    assert.match(clean, /#EXT-X-MEDIA-SEQUENCE:100\n/);
 });
 test('mobile resolver retries a failed initial master and keeps worst on a video rendition', async () => {
     const audio = '#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"\n' + CDN + '/audio.m3u8';

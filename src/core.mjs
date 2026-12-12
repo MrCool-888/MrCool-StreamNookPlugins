@@ -35,11 +35,12 @@ function compareEdge(a, b) {
 }
 
 class MediaLane {
-    constructor(session, target, readText, reportAds) {
+    constructor(session, target, readText, reportAds, { keepBackupsWarm = false } = {}) {
         this.target = target;
         this.session = session;
         this.readText = readText;
         this.reportAds = reportAds;
+        this.keepBackupsWarm = keepBackupsWarm;
         this.window = new LiveWindow();
         this.feeds = new Map(['main', ...BACKUPS.filter(context => context !== session.primaryContext)]
             .map(context => [context, { context, attemptAt: -Infinity, adSeenAt: -Infinity, sample: null, pending: null }]));
@@ -70,7 +71,8 @@ class MediaLane {
         try {
             const { text, url } = await this.readText(variant.uri, this.session.signal);
             const playlist = recoverLiveTail(parse(text, url, true), text);
-            if ((main || context === 'site') && (playlist.ads || (playlist.supported && playlist.segments.length))) {
+            const inUse = main || context === 'site' || (this.keepBackupsWarm && this.window.source === feed.context);
+            if (inUse && (playlist.ads || (playlist.supported && playlist.segments.length))) {
                 const now = performance.now();
                 feed.adSeenAt = playlist.ads ? now : -Infinity;
                 this.reportAds?.(this.hasRecentAds(now));
@@ -111,7 +113,52 @@ class MediaLane {
         return this.window.render(true);
     }
 
+    preferredBackup(candidates) {
+        candidates.sort((a, b) => compareEdge(b, a));
+        const freshest = candidates[0];
+        if (!freshest) return null;
+        // Keep the requested picture when it is within one segment of the freshest feed.
+        return candidates.find(sample => fullQuality(sample.variant, this.target) &&
+            (freshest.edge.date >= 0 && sample.edge.date >= 0
+                ? compareEdge(freshest, sample) <= freshest.edge.duration * 1000 + 50
+                : freshest.edge.liveSequence - sample.edge.liveSequence <= 1)) ?? freshest;
+    }
+
+    async updateMobile() {
+        const main = this.feeds.get('main');
+        const backups = [...this.feeds.values()].filter(feed => feed !== main);
+        const reads = [this.refresh(main), ...backups.map(feed => this.refresh(feed,
+            feed.context === 'site' ? SITE_CHECK_INTERVAL : 1100))];
+        const edge = this.window.lastLive;
+        const advances = sample => this.usable(sample, performance.now()) &&
+            (edge === null || sample.edge.liveSequence > edge);
+        const primary = await Promise.race([reads[0], wait(HANDOFF_BUDGET)]);
+        if (advances(primary)) return this.publish(primary);
+
+        const tail = this.window.window.at(-1)?.segment;
+        // A repeat is normal between segment publications. After one segment's
+        // duration or a confirmed ad, an advancing backup is more useful.
+        if (this.usable(primary, performance.now()) && !this.hasRecentAds() && tail &&
+            performance.now() - this.lastAdvanceAt < tail.duration * 1000) return this.publish(primary);
+
+        const next = () => advances(main.sample) ? main.sample :
+            this.preferredBackup(backups.map(feed => feed.sample).filter(advances));
+        const ready = next();
+        if (ready) return this.publish(ready);
+
+        // One clean feed is enough. A slow or ad-filled standby should not
+        // delay delivery of segments the active player can already use.
+        const advancing = Promise.any(reads.map(async read => {
+            const sample = await read;
+            if (!advances(sample)) throw new Error('No advance from playback feed');
+            return sample;
+        })).catch(() => null);
+        await Promise.race([advancing, wait(edge === null ? STARTUP_BACKUP_BUDGET : HANDOFF_BUDGET)]);
+        return this.publish(next());
+    }
+
     async update(checkSite) {
+        if (this.keepBackupsWarm) return this.updateMobile();
         const main = this.refresh(this.feeds.get('main'));
         const activeBackup = this.window.source === 'main' ? null : this.feeds.get(this.window.source);
         const warm = activeBackup ?? this.feeds.get('embed') ?? this.feeds.get('popout');
@@ -141,16 +188,7 @@ class MediaLane {
         const budget = deadline ? HANDOFF_BUDGET : STARTUP_BACKUP_BUDGET;
         await Promise.race([ready, wait(budget)]);
         const now = performance.now();
-        const candidates = backups.map(feed => feed.sample).filter(sample => this.usable(sample, now));
-        candidates.sort((a, b) => compareEdge(b, a));
-        const freshest = candidates[0];
-        if (!freshest) return this.publish(null);
-        // Keep the requested picture when it is within one segment of the freshest feed.
-        const chosen = candidates.find(sample => fullQuality(sample.variant, this.target) &&
-            (freshest.edge.date >= 0 && sample.edge.date >= 0
-                ? compareEdge(freshest, sample) <= freshest.edge.duration * 1000 + 50
-                : freshest.edge.liveSequence - sample.edge.liveSequence <= 1));
-        return this.publish(chosen ?? freshest);
+        return this.publish(this.preferredBackup(backups.map(feed => feed.sample).filter(sample => this.usable(sample, now))));
     }
 
     playlist(checkSite) {

@@ -1,0 +1,11 @@
+id = "community.sdrifter.stall-journal"
+name = "Stall Journal"
+version = "1.0.0"
+author = "SDrifter"
+tier = "A"
+description = "Track buffering interruptions during single-stream playback. Review the last eight pauses and recovery times in this window."
+host_min = "8.10.0"
+
+[runtime]
+kind = "ui"
+entry = "main.mjs"

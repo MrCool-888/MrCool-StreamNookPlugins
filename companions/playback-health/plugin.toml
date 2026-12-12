@@ -1,0 +1,11 @@
+id = "community.sdrifter.playback-health"
+name = "Playback Health"
+version = "1.0.0"
+author = "SDrifter"
+tier = "A"
+description = "Check resolution, buffered time and dropped frames in one player. Toggle a compact readout from the command palette."
+host_min = "8.10.0"
+
+[runtime]
+kind = "ui"
+entry = "main.mjs"

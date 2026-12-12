@@ -5,7 +5,7 @@ A StreamNook plugin for Twitch live playback on Windows x64 and the StreamNook A
 ## Install from Marketplace
 
 - On **Windows x64**, open **Marketplace → Sources → Add source** in StreamNook 8.10.0 or later.
-- On **Android**, open **You → Plugins → Sources → Add a community source** in [StreamNook Plugin Preview](https://github.com/MrCool-888/StreamNook-Android/releases/tag/android-plugin-preview-v1.0.13-rc.5).
+- On **Android**, open **You → Plugins → Sources → Add source** in [StreamNook Plugin Preview 1.0.14 RC 1](https://github.com/MrCool-888/StreamNook-Android/releases/tag/android-plugin-preview-v1.0.14-rc.1).
 
 Paste the same source URL in either app and confirm the signing key fingerprint shown by StreamNook.
 
@@ -15,7 +15,7 @@ https://raw.githubusercontent.com/MrCool-888/streamnook-cleanfeed/refs/heads/mai
 
 Open **Discover**, install **Twitch CleanFeed** from **Twitch CleanFeed by MrCool-888**, then enable it under **Installed**. Disable an existing local copy before installing from the source.
 
-If you added the Android preview source earlier, remove it under **Sources** after adding the shared URL.
+On Android, you can enter the shared URL again to bring a saved source back into the **Sources** list. If you added the earlier Android-only source, remove that entry after adding the shared URL.
 
 ### Install from a ZIP on Windows
 

@@ -3,7 +3,7 @@
   "name": "Twitch CleanFeed by MrCool-888",
   "operator": "MrCool-888",
   "operator_pubkey": "RWQ5R4L71H6q81yuBVMLhODhaxak5uBnyjKrNhxwnDffFacXhjDszmeS",
-  "generated_at": "2026-12-12T18:39:20Z",
+  "generated_at": "2026-12-12T19:24:02Z",
   "plugins": [
     {
       "id": "community.mrcool-888.cleanfeed",
@@ -38,7 +38,7 @@
           "size": 41029
         }
       },
-      "readme_url": "https://raw.githubusercontent.com/MrCool-888/streamnook-cleanfeed/v1.2.15/README.md",
+      "readme_url": "https://raw.githubusercontent.com/MrCool-888/streamnook-cleanfeed/4ca91b9c03f8c565662df15a84a68778ae5d7fa5/README.md",
       "artifact": {
         "sha256": "1371039113a5dbf6195aad4e14da9ae6958501d6544e270cedb43ff8fd29b8a0",
         "url": "https://github.com/MrCool-888/streamnook-cleanfeed/releases/download/v1.2.15/twitch-cleanfeed-streamnook-1.2.15-windows.zip",

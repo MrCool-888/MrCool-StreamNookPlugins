@@ -1,0 +1,11 @@
+id = "community.sdrifter.score-cover"
+name = "Score Cover"
+version = "1.0.0"
+author = "SDrifter"
+tier = "A"
+description = "Hide score spoilers behind a solid strip at the top or bottom of the player. Adjust its height or toggle it with a shortcut."
+host_min = "8.10.0"
+
+[runtime]
+kind = "ui"
+entry = "main.mjs"

@@ -1,31 +1,46 @@
-# CleanFeed desktop companions
+# StreamNook desktop companions
 
-These optional UI plugins listen to Twitch CleanFeed on StreamNook for Windows 8.10.0 or later. You can use either one or both. They do not replace CleanFeed, access your Twitch account, request playlists, or modify playback.
+Pick any of these ten optional UI plugins for StreamNook on Windows 8.10.0 or later. Only the two break plugins require Twitch CleanFeed. The other eight work independently. No plugin here makes network requests or needs account credentials.
 
-## Try a plugin
+## Try one
 
-1. Install and enable **Twitch CleanFeed**. Leave it selected as the playback resolver.
-2. Open **Settings → Plugins → Sources → Develop → Register a plugin folder**. Select [break-notices](./break-notices) or [break-history](./break-history) from this checkout. Each has its own `plugin.toml`.
-3. Enable the companion under **Installed**. Open its gear to change the timer setting or view the history.
-4. Watch a single Twitch live stream resolved by CleanFeed. If the stream was already open when you enabled the resolver, reopen it.
+1. Open **Settings → Plugins → Sources → Develop → Register a plugin folder**.
+2. Select the individual folder linked below, or extract its development ZIP and select the folder containing `plugin.toml`.
+3. Enable it under **Installed**. Open the gear for settings. Commands appear in the command palette. Bind optional shortcuts under **Player** if you want them. The plugins assign none by default.
+4. For break events, enable Twitch CleanFeed as your resolver and open a single Twitch live stream. Reopen the stream if you changed resolvers during playback.
 
-The companions are separate from the signed marketplace package. They need the desktop status signal. Android and multistream playback do not provide it.
+These are local development plugins, separate from the signed marketplace package. They do not change the resolver or the Android app.
 
-## What you’ll see
+## Pick a tool
 
-**Break Notices** displays a four-second message inside the player when CleanFeed detects a break. The end notice includes the observed duration. Turn on **Keep the timer visible** to follow elapsed time as reports arrive. Only this preference is stored locally. The notices are click-through and do not require the player menu to be open.
+| Plugin | How to use it |
+| --- | --- |
+| [Break Notices](./break-notices) | See a four-second notice when a detected break starts or ends. Enable **Keep the timer visible** for a running count. |
+| [Break History](./break-history) | Check start times, durations and the total for the latest eight intervals. Clearing the list preserves a live interval. |
+| [Moment Marks](./moment-marks) | Run **Mark a moment** or bind a key. Label, delete or copy up to 40 highlights in settings. Offsets are elapsed time from the first mark, so they include pauses and cannot be used as exact VOD timestamps. |
+| [Chat Drafts](./chat-drafts) | Save up to 12 single-line phrases of 200 characters each. Choose **Insert draft** in the palette to insert one at the cursor in an open chat. You still control sending. |
+| [Stream Clocks](./stream-clocks) | Run **Open stream clocks** or use the gear. Compare local time and date with two selectable broadcast regions in a popout. |
+| [Screen Shade](./screen-shade) | Run **Apply screen shade** or bind a key. Adjust video brightness from 40% to 100% and optionally add a warm tint. Chat and controls stay bright. |
+| [Score Cover](./score-cover) | Run **Show score cover** or bind a key. Manually cover the top or bottom 4–32% of the picture to hide tickers. Check the position before watching a delayed game. |
+| [Watch Reminder](./watch-reminder) | Choose a stretch interval in settings. Only active playback in one visible player counts. Reminders leave the video playing. |
+| [Playback Health](./playback-health) | Run **Show playback health** for resolution, continuous buffer ahead and frame statistics reported by a single player. |
+| [Stall Journal](./stall-journal) | Review the eight latest recovered waits of at least two seconds, with total and longest durations. Skips startup, seeks, pauses and hidden or multiple players. |
 
-**Break History** shows start times in your local time zone and durations in minutes and seconds. The total covers the latest eight intervals. **Clear history** keeps a live interval until it finishes. Disabling the companion or closing the window clears the history. Channel names and viewing history are never saved.
+### What a break means
 
-The clock starts with the first report a companion receives. CleanFeed can detect ads on a different feed from the one you see, so these times describe the signal and cannot tell you how much video was skipped. Repeated reports extend the same interval. Switching streams or going eight seconds without a report stops the count at the last observation, without an end notice.
+Both break plugins work with **Show ad status** switched off. Each starts timing with the first CleanFeed report it receives. CleanFeed can detect ads on a different feed from the one you see, so these times describe the signal and cannot tell you how much video was skipped. Repeated reports extend the same interval. Switching streams or going eight seconds without a report stops the count at the last observation, without an end notice. Android and multistream playback do not provide this signal.
+
+### Local data
+
+The notice timer preference, reminder interval, clock regions and saved drafts use local storage. Phrases are stored as plain text and appear in the palette. Avoid saving sensitive text. Remove a phrase in settings to delete it. Break history, moment marks and stall records stay in memory and disappear when the plugin is disabled or the window closes. Copy the highlights you want to keep before closing.
 
 ## Test and package
 
-From the repository root, run the tests with Node.js 24 and build the two development ZIPs with PowerShell.
+From the repository root with Node.js 24 and PowerShell, run the companion tests and build separate development ZIPs.
 
 ```powershell
-node --test companions/break-notices/test/notices.test.mjs companions/break-history/test/history.test.mjs
+node --test "companions/*/test/*.test.mjs"
 .\companions\package.ps1
 ```
 
-Each ZIP in `dist` contains a root manifest, one ES module and the license. Extract it before registering its folder. No signing key, Node.js runtime or build step is needed to run either module inside StreamNook.
+Each ZIP in `dist` contains a root manifest, one ES module and the license. StreamNook loads the extracted module directly without a signing key, Node.js runtime or build step.

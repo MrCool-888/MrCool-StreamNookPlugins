@@ -4,7 +4,11 @@ $root = Split-Path -Parent $PSScriptRoot
 $output = Join-Path $root 'dist'
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 
-foreach ($name in 'break-notices', 'break-history') {
+$plugins = @(
+    'break-notices', 'break-history', 'moment-marks', 'chat-drafts', 'stream-clocks',
+    'screen-shade', 'score-cover', 'watch-reminder', 'playback-health', 'stall-journal'
+)
+foreach ($name in $plugins) {
     $folder = Join-Path $PSScriptRoot $name
     $manifest = Join-Path $folder 'plugin.toml'
     $text = Get-Content -LiteralPath $manifest -Raw

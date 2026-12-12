@@ -38,7 +38,7 @@ For broadcasts with multiple resolutions, choose **Source** for the broadcaster'
 
 ### Optional desktop companions
 
-Two separate UI plugins can read CleanFeed’s status while you watch a single Twitch live stream on Windows. **Break Notices** briefly shows when a detected break starts and ends, with an optional timer. **Break History** keeps the latest eight intervals in the current window. Both work with **Show ad status** switched off. See the [companion setup guide](./companions/README.md) to try either one from a source checkout.
+**Break Notices** and **Break History** can show CleanFeed’s detected breaks on Windows even with **Show ad status** switched off. Eight more optional desktop plugins cover highlights, chat drafts, world clocks, screen brightness, score spoilers, watch reminders and playback diagnostics. See the [companion setup guide](./companions/README.md) to try any plugin independently from a source checkout.
 
 ## Ad-block notices on Android
 

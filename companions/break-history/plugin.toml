@@ -1,0 +1,11 @@
+id = "community.sdrifter.cleanfeed-history"
+name = "CleanFeed Break History"
+version = "1.0.0"
+author = "SDrifter"
+tier = "A"
+description = "See recent ad breaks detected by Twitch CleanFeed, with start times and observed durations kept only in this window."
+host_min = "8.10.0"
+
+[runtime]
+kind = "ui"
+entry = "main.mjs"

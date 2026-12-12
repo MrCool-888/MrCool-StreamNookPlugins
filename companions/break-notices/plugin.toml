@@ -1,0 +1,11 @@
+id = "community.sdrifter.cleanfeed-notices"
+name = "CleanFeed Break Notices"
+version = "1.0.0"
+author = "SDrifter"
+tier = "A"
+description = "Show brief start and end notices for ad breaks detected by Twitch CleanFeed, with an optional elapsed timer."
+host_min = "8.10.0"
+
+[runtime]
+kind = "ui"
+entry = "main.mjs"

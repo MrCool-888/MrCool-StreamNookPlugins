@@ -36,6 +36,10 @@ Open the gear on **Settings → Plugins → Installed → Twitch CleanFeed** and
 
 For broadcasts with multiple resolutions, choose **Source** for the broadcaster's original quality. During an ad break, CleanFeed prefers matching resolution and frame rate when that feed is close to the live edge. It can use a compatible lower rendition. If all available feeds carry ads, playback may buffer until clean segments return. Twitch Turbo and channel subscriptions that already provide ad-free playback use StreamNook's normal path.
 
+### Optional desktop companions
+
+Two separate UI plugins can read CleanFeed’s status while you watch a single Twitch live stream on Windows. **Break Notices** briefly shows when a detected break starts and ends, with an optional timer. **Break History** keeps the latest eight intervals in the current window. Both work with **Show ad status** switched off. See the [companion setup guide](./companions/README.md) to try either one from a source checkout.
+
 ## Ad-block notices on Android
 
 A red shield and **Ads blocked by CleanFeed** appear at the top left for four seconds when CleanFeed detects an ad break and delivers fresh clean video. Tap the player to show **Blocking ads** or **No ads detected** at the top right with the playback controls.

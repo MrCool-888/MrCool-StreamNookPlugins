@@ -1,0 +1,11 @@
+id = "community.sdrifter.moment-marks"
+name = "Moment Marks"
+version = "1.0.0"
+author = "SDrifter"
+tier = "A"
+description = "Mark stream highlights from the command palette or a custom shortcut, label them and copy a timeline from this window."
+host_min = "8.10.0"
+
+[runtime]
+kind = "ui"
+entry = "main.mjs"

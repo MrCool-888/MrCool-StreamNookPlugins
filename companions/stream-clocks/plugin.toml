@@ -1,0 +1,11 @@
+id = "community.sdrifter.stream-clocks"
+name = "Stream Clocks"
+version = "1.0.0"
+author = "SDrifter"
+tier = "A"
+description = "Compare local time with two broadcast time zones in a small StreamNook popout. Includes weekday and daylight saving changes."
+host_min = "8.10.0"
+
+[runtime]
+kind = "ui"
+entry = "main.mjs"

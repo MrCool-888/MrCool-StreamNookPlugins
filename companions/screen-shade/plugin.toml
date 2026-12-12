@@ -1,0 +1,11 @@
+id = "community.sdrifter.screen-shade"
+name = "Screen Shade"
+version = "1.0.0"
+author = "SDrifter"
+tier = "A"
+description = "Dim just the video or give it a warm tint without changing the rest of the interface or your display settings."
+host_min = "8.10.0"
+
+[runtime]
+kind = "ui"
+entry = "main.mjs"

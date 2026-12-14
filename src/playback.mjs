@@ -7,13 +7,20 @@ import { readMaster, publicMaster, twitchText } from './twitch.mjs';
 
 const MAX_SESSIONS = 48;
 
-async function startPlaybackServer({ loadMaster = publicMaster, readText = twitchText, onAdStatus = () => {} } = {}) {
+async function startPlaybackServer({
+    loadMaster = publicMaster,
+    readText = twitchText,
+    onAdStatus = () => {},
+    onPlaybackStatus = () => {},
+} = {}) {
     const sessions = new Map();
     const shutdown = new AbortController();
     let currentSolo = 0;
     let nextSolo = 0;
     let blockingAds = false;
     let lastStatusAt = -Infinity;
+    let servingSolo = null;
+    let lastPlaybackAt = -Infinity;
 
     function reportAds(blocking) {
         const now = performance.now();
@@ -21,6 +28,14 @@ async function startPlaybackServer({ loadMaster = publicMaster, readText = twitc
         blockingAds = blocking;
         lastStatusAt = now;
         onAdStatus({ blocking, session: currentSolo });
+    }
+
+    function reportPlayback(sid) {
+        const now = performance.now();
+        if (sid === servingSolo && (sid === null || now - lastPlaybackAt < 2000)) return;
+        servingSolo = sid;
+        lastPlaybackAt = now;
+        onPlaybackStatus({ serving: sid !== null });
     }
 
     const server = createServer(async (request, response) => {
@@ -49,6 +64,7 @@ async function startPlaybackServer({ loadMaster = publicMaster, readText = twitc
                 }));
             }
             const body = await session.lanes.get(index).playlist(session.soloId === currentSolo);
+            if (body && session.soloId === currentSolo && !session.signal.aborted) reportPlayback(match[1]);
             response.writeHead(body ? 200 : 503, {
                 'Content-Type': 'application/vnd.apple.mpegurl',
                 'Cache-Control': 'no-store',
@@ -97,6 +113,7 @@ async function startPlaybackServer({ loadMaster = publicMaster, readText = twitc
             const route = randomUUID();
             const session = new PlaybackSession(master, primaryContext, lookup, controller);
             session.soloId = soloId;
+            session.streamId = args.stream_id;
             sessions.set(route, session);
             session.getPublicMaster(primaryContext === 'embed' ? 'popout' : 'embed');
             const lines = ['#EXTM3U', ...master.groups];
@@ -104,10 +121,19 @@ async function startPlaybackServer({ loadMaster = publicMaster, readText = twitc
                 lines.push(variant.tag, base + '/' + route + '/' + index + '.m3u8');
             });
             // StreamNook uses the label as playback provenance in its native notice.
-            return { master: lines.join('\n') + '\n', base, region: 'CleanFeed' };
+            return { master: lines.join('\n') + '\n', base, region: 'CleanFeed', sid: route };
+        },
+        end(args) {
+            const session = sessions.get(args?.sid);
+            if (!session || session.streamId !== args.stream_id) return;
+            session.controller.abort();
+            sessions.delete(args.sid);
+            if (session.soloId === currentSolo) reportAds(false);
+            if (args.sid === servingSolo) reportPlayback(null);
         },
         async close() {
             reportAds(false);
+            reportPlayback(null);
             shutdown.abort();
             sessions.clear();
             await new Promise(done => {

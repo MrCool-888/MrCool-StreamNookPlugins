@@ -30,7 +30,7 @@ When upgrading, disable the old copy before registering the new folder. Enable t
 
 ## Ad status on Windows
 
-When CleanFeed resolves a stream, StreamNook's playback notice reads **Ad-free via CleanFeed** and **CleanFeed resolved this stream**.
+On StreamNook 8.11, the top-left shield notice reads **Ad-free via CleanFeed** while CleanFeed serves the stream. Under **Settings → Integrations**, Twitch CleanFeed shows when it is ready for Twitch live streams, active on the current stream, or off. StreamNook selects one playback integration at a time.
 
 Open the gear on **Settings → Plugins → Installed → Twitch CleanFeed** and turn on **Show ad status**. **No ads detected** appears at the left edge of the top-right controls whenever the single-stream player menu is visible. The label reads **Blocking ads** when CleanFeed detects ads in the active stream's primary feed or sees them on Twitch's public website feed while StreamNook uses its own feed. Twitch can serve different ads to different sessions. The switch is off by default, and StreamNook remembers your choice.
 

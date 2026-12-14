@@ -32,9 +32,10 @@ const AD = '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:405\n' +
     '#EXTINF:2,Amazon|test\n' + CDN + '/adsquared/ad.ts\n' +
     '#EXT-X-TWITCH-PREFETCH:' + CDN + '/adsquared/next.ts\n';
 
-async function relay(t, feeds, onAdStatus) {
+async function relay(t, feeds, onAdStatus, onPlaybackStatus) {
     const server = await startPlaybackServer({
         onAdStatus,
+        onPlaybackStatus,
         loadMaster: async (_channel, context) => readMaster(master(context)),
         readText: async url => ({ url, text: await feeds[new URL(url).pathname.slice(1, -5)] }),
     });
@@ -44,7 +45,7 @@ async function relay(t, feeds, onAdStatus) {
         const url = result.master.split('\n').find(line => line.startsWith('http'));
         return { result, url, load: async () => (await fetch(url)).text() };
     }
-    return { ...(await resolve()), resolve };
+    return { ...(await resolve()), resolve, end: server.end };
 }
 
 test('browser Twitch fetch omits credentials and follows opaque cross-origin redirects', async () => {
@@ -303,6 +304,32 @@ test('only confirmed ads on the current solo stream drive the indicator', async 
     assert.equal(updates.length, count, 'old sessions and grid tiles cannot light the solo indicator');
 });
 
+test('playback status follows served solo media and ignores stale end calls', async t => {
+    const feeds = { main: AD, embed: AD, popout: AD, site: AD };
+    const updates = [];
+    const { result, url, load, resolve, end } = await relay(t, feeds, undefined, status => updates.push(status));
+    assert.equal((await fetch(url)).status, 503);
+    assert.deepEqual(updates, [], 'resolution and an empty relay do not mean CleanFeed is serving');
+
+    feeds.main = media(100, 102);
+    await delay(220);
+    assert.match(await load(), /live\/102\.ts/);
+    assert.deepEqual(updates, [{ serving: true }]);
+
+    const next = await resolve();
+    assert.match(await next.load(), /live\/102\.ts/);
+    end({ stream_id: 'solo', sid: result.sid });
+    end({ stream_id: 'wrong-stream', sid: next.result.sid });
+    assert.deepEqual(updates, [{ serving: true }, { serving: true }]);
+    assert.equal((await fetch(url)).status, 404, 'the ended relay is released');
+
+    end({ stream_id: 'solo', sid: next.result.sid });
+    assert.deepEqual(updates.at(-1), { serving: false });
+    const tile = await resolve('grid-tile');
+    assert.match(await tile.load(), /live\/102\.ts/);
+    assert.equal(updates.at(-1).serving, false, 'a grid tile does not mark the main player as active');
+});
+
 test('detects a website preroll without waiting for it or replacing the clean host feed', { timeout: 5000 }, async t => {
     const site = Promise.withResolvers();
     const blocked = Promise.withResolvers();
@@ -407,6 +434,96 @@ test('the native player notice credits only the CleanFeed resolver and restores 
     assert.deepEqual(own.copy(), ['Ad-free via plugin', cleanFeed]);
 });
 
+test('StreamNook 8.11 shows the lifecycle panel and brands its shield card only during CleanFeed playback', async () => {
+    function paragraph(data) {
+        const element = { tagName: 'P' };
+        const text = { data, nodeType: 3, isConnected: true, parentElement: element };
+        element.firstChild = element.lastChild = text;
+        return element;
+    }
+    const title = paragraph('Ad-free');
+    const detail = paragraph('Ads are blocked on this stream.');
+    const turbo = paragraph('Ad-free via Twitch Turbo');
+    title.nextElementSibling = detail;
+    turbo.nextElementSibling = paragraph('Playing straight from Twitch.');
+    const document = { documentElement: {}, querySelectorAll: () => [title, detail, turbo, turbo.nextElementSibling] };
+    const pluginId = 'community.mrcool-888.cleanfeed';
+    const listeners = new Map();
+    const timers = new Set();
+    let panel, runtime = 'starting', provider = null;
+    const window = {
+        addEventListener() {}, removeEventListener() {},
+        setTimeout: callback => { timers.add(callback); return callback; },
+        clearTimeout: callback => timers.delete(callback),
+        __TAURI_INTERNALS__: {
+            async invoke(command, args) {
+                if (command === 'plugins_list') return [{ id: pluginId, status: { state: runtime } }];
+                assert.equal(command, 'plugins_provides');
+                assert.equal(args.feature, 'playback.resolve');
+                return provider;
+            },
+        },
+    };
+    const api = {
+        pluginId, components: {},
+        libs: { react: { createElement: (_tag, _props, ...children) => children.flat(Infinity),
+            useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot() } },
+        events: { listen: async (name, handler) => { listeners.set(name, handler); } },
+        settings: { registerPanel() {} },
+        ui: { registerOverlay() {}, registerSlot: (slot, { Component }) => {
+            assert.equal(slot, 'integrations.settings');
+            panel = Component;
+        } },
+    };
+    const source = await readFile(new URL('../src/ui.mjs', import.meta.url), 'utf8');
+    const dispose = runInNewContext(source.replace('export function activate', 'function activate') + '\nactivate(api);', {
+        document, api, window, localStorage: { getItem: () => 'false' },
+        MutationObserver: class { observe() {} disconnect() {} },
+    });
+    const label = () => panel().join('');
+    const heading = () => title.firstChild.data;
+    const status = serving => listeners.get('plugin://status')({ plugin_id: pluginId, slot: 'cleanfeed.playback', value: { serving } });
+    async function setRuntime(state, selected = provider) {
+        runtime = state;
+        provider = selected;
+        listeners.get('plugin://state-changed')();
+        await delay(0);
+    }
+
+    await delay(0);
+    assert.equal(label(), 'Starting');
+    await setRuntime('on', pluginId);
+    assert.equal(label(), 'Ready for Twitch live streams');
+    assert.equal(heading(), 'Ad-free');
+
+    status(true);
+    assert.equal(label(), 'Active on this stream');
+    assert.equal(heading(), 'Ad-free via CleanFeed');
+    assert.equal(detail.firstChild.data, 'Ads are blocked on this stream.');
+    assert.equal(turbo.firstChild.data, 'Ad-free via Twitch Turbo');
+
+    status(false);
+    assert.equal(heading(), 'Ad-free');
+    status(true);
+    [...timers][0]();
+    assert.equal(label(), 'Ready for Twitch live streams');
+    assert.equal(heading(), 'Ad-free');
+
+    await setRuntime('on', 'community.ad-bypass');
+    status(true);
+    assert.equal(label(), 'Another playback integration is selected');
+    assert.equal(heading(), 'Ad-free');
+    await setRuntime('retrying', null);
+    assert.equal(label(), 'Restarting');
+    await setRuntime('off');
+    assert.equal(label(), 'Off');
+
+    await setRuntime('on', pluginId);
+    status(true);
+    dispose();
+    assert.equal(heading(), 'Ad-free');
+});
+
 test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 5000 }, async () => {
     const root = fileURLToPath(new URL('../', import.meta.url));
     const runtime = fileURLToPath(new URL('../runtime/node.exe', import.meta.url));
@@ -425,5 +542,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 3), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '1.2.13', hooks: [] }, {}, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '1.2.17', hooks: [] }, {}, null]);
 });

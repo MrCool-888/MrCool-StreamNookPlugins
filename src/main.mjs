@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { startPlaybackServer } from './playback.mjs';
 
-const VERSION = '1.2.13';
+const VERSION = '1.2.17';
 const FRAME_LIMIT = 4 * 1024 * 1024;
 
 async function* readFrames(input) {
@@ -32,8 +32,13 @@ function send(id, fields) {
     process.stdout.write(Buffer.concat([Buffer.from('Content-Length: ' + payload.length + '\r\n\r\n'), payload]));
 }
 
+function setStatus(slot, value) {
+    send(undefined, { method: 'set_status', params: { slot, value } });
+}
+
 const playback = await startPlaybackServer({
-    onAdStatus: value => send(undefined, { method: 'set_status', params: { slot: 'cleanfeed.ad-status', value } }),
+    onAdStatus: value => setStatus('cleanfeed.ad-status', value),
+    onPlaybackStatus: value => setStatus('cleanfeed.playback', value),
 });
 let stopped;
 function stop() {
@@ -59,6 +64,9 @@ try {
                     playback.resolve(params.args)
                         .then(result => send(id, { result }))
                         .catch(() => send(id, { result: { declined: true } }));
+                } else if (params?.action === 'playback.ended') {
+                    playback.end(params.args);
+                    send(id, { result: null });
                 } else {
                     send(id, { error: { code: -32601, message: 'Unknown action' } });
                 }

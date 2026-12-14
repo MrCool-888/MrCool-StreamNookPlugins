@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// Backup profile waterfall, rendition probing and segment recovery adapt GiginoTV/Twitch-Adblock v1.4.0.
 import { LiveWindow, parse, recoverLiveTail } from './hls.mjs';
+import { BACKUP_PROFILES, getPublicProfile } from './twitch-master.mjs';
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms).unref?.());
-const BACKUPS = ['embed', 'popout', 'site'];
+const STANDBYS = ['embed', 'popout', 'site'];
+const BACKUPS = [...new Set([...STANDBYS, ...BACKUP_PROFILES])];
 const SAMPLE_MAX_AGE = 2000;
 const HANDOFF_BUDGET = 250;
 const STARTUP_BACKUP_BUDGET = 1300;
 const SITE_CHECK_INTERVAL = 2000;
 const AD_EVIDENCE_MAX_AGE = 6000;
 
-function chooseVariant(master, target) {
+function chooseVariants(master, target) {
     const audio = variant => variant.attributes.CODECS?.split(',').find(codec => codec.trim().startsWith('mp4a'))?.trim();
     const targetAudio = audio(target);
     const compatible = master.variants.filter(variant =>
@@ -17,8 +20,11 @@ function chooseVariant(master, target) {
         (variant.height === 0) === (target.height === 0) &&
         (variant.width >= variant.height) === (target.width >= target.height) &&
         variant.width <= target.width && variant.height <= target.height);
-    return compatible.sort((a, b) => b.width * b.height - a.width * a.height ||
-        Math.abs(a.frameRate - target.frameRate) - Math.abs(b.frameRate - target.frameRate))[0];
+    compatible.sort((a, b) => b.width * b.height - a.width * a.height ||
+        Math.abs(a.frameRate - target.frameRate) - Math.abs(b.frameRate - target.frameRate) || b.bandwidth - a.bandwidth);
+    if (compatible.length < 2) return compatible;
+    const alternate = compatible.find(variant => variant.uri !== compatible[0].uri);
+    return alternate ? [compatible[0], alternate] : [compatible[0]];
 }
 
 function fullQuality(variant, target) {
@@ -44,6 +50,8 @@ class MediaLane {
         this.window = new LiveWindow();
         this.feeds = new Map(['main', ...BACKUPS.filter(context => context !== session.primaryContext)]
             .map(context => [context, { context, attemptAt: -Infinity, adSeenAt: -Infinity, sample: null, pending: null }]));
+        this.standbys = STANDBYS.map(context => this.feeds.get(context)).filter(Boolean);
+        this.preferred = null;
         this.lastAdvanceAt = -Infinity;
     }
 
@@ -52,6 +60,7 @@ class MediaLane {
     }
 
     refresh(feed, interval = 200) {
+        if (this.session.signal.aborted) return Promise.resolve(null);
         if (feed.pending) return feed.pending;
         if (performance.now() - feed.attemptAt < interval) return Promise.resolve(feed.sample);
         feed.attemptAt = performance.now();
@@ -66,24 +75,48 @@ class MediaLane {
         const main = feed.context === 'main';
         const context = main ? this.session.primaryContext : feed.context;
         const master = context === 'host' ? this.session.master : await this.session.getPublicMaster(context);
-        const variant = master === this.session.master ? this.target : master && chooseVariant(master, this.target);
-        if (!variant) return null;
+        if (!master || this.session.signal.aborted) return null;
+        const variants = master === this.session.master ? [this.target] : chooseVariants(master, this.target);
+        let sample = null, partial = null;
+        for (const variant of variants) {
+            const candidate = await this.readVariant(feed, context, master, variant);
+            if (this.session.signal.aborted) return null;
+            if (main || this.advances(candidate)) {
+                sample = candidate;
+                break;
+            }
+            if (!candidate) continue;
+            if (this.usable(candidate, performance.now())) sample ??= candidate;
+            else if (!partial || (candidate.edge?.liveSequence ?? -1) > (partial.edge?.liveSequence ?? -1)) partial = candidate;
+        }
+        sample ??= partial;
+        const inUse = main || context === 'site' || this.window.source === feed.context;
+        if (inUse && sample) {
+            const now = performance.now();
+            feed.adSeenAt = sample.playlist.ads ? now : -Infinity;
+            this.reportAds?.(this.hasRecentAds(now));
+        }
+        return sample;
+    }
+
+    async readVariant(feed, context, master, variant) {
         try {
             const { text, url } = await this.readText(variant.uri, this.session.signal);
-            const playlist = recoverLiveTail(parse(text, url, true), text);
-            const inUse = main || context === 'site' || (this.keepBackupsWarm && this.window.source === feed.context);
-            if (inUse && (playlist.ads || (playlist.supported && playlist.segments.length))) {
-                const now = performance.now();
-                feed.adSeenAt = playlist.ads ? now : -Infinity;
-                this.reportAds?.(this.hasRecentAds(now));
-            }
-            if (playlist.ads) this.window.forgetHints(feed.context);
-            if (!playlist.supported || playlist.ads || (!main && playlist.ended) ||
-                playlist.variants.length || !playlist.segments.length ||
-                playlist.segments.some(segment => segment.liveSequence === null)) {
-                if (!main && playlist.ended) this.session.invalidateMaster(context, master);
+            if (this.session.signal.aborted) return null;
+            const parsed = parse(text, url, true);
+            if (parsed.ads) this.window.forgetHints(feed.context);
+            const playlist = recoverLiveTail(parsed, text);
+            const main = feed.context === 'main';
+            if (!main && playlist.ended) {
+                this.session.invalidateMaster(context, master);
                 return null;
             }
+            if (!playlist.supported || playlist.variants.length || !playlist.segments.length) return null;
+            if (playlist.ads) {
+                const segments = playlist.segments.filter(segment => segment.verifiedLive);
+                return { context: feed.context, playlist, variant, segments, edge: segments.at(-1), at: performance.now() };
+            }
+            if (playlist.segments.some(segment => segment.liveSequence === null)) return null;
             return { context: feed.context, playlist, variant, edge: playlist.segments.at(-1), at: performance.now() };
         } catch (error) {
             if (context !== 'host' && [401, 403, 404].includes(error.status)) this.session.invalidateMaster(context, master);
@@ -92,7 +125,7 @@ class MediaLane {
     }
 
     usable(sample, now) {
-        if (!sample || now - sample.at > SAMPLE_MAX_AGE) return false;
+        if (!sample?.edge || sample.playlist.ads || now - sample.at > SAMPLE_MAX_AGE) return false;
         const last = this.window.window.at(-1)?.segment;
         if (!last) return true;
         const sequence = sample.edge.liveSequence;
@@ -105,11 +138,20 @@ class MediaLane {
             (sample.context === 'main' || this.window.compatible(sample.playlist));
     }
 
+    advances(sample) {
+        return this.usable(sample, performance.now()) &&
+            (this.window.lastLive === null || sample.edge.liveSequence > this.window.lastLive);
+    }
+
     publish(sample) {
+        if (this.session.signal.aborted) return null;
         if (!sample) return this.window.render(false);
         const before = this.window.lastLive;
         if (!this.window.accept(sample.playlist, sample.context)) return this.window.render(false);
-        if (this.window.lastLive !== before) this.lastAdvanceAt = performance.now();
+        if (this.window.lastLive !== before) {
+            this.lastAdvanceAt = performance.now();
+            if (sample.context !== 'main' && !sample.stitched) this.preferred = sample.context;
+        }
         return this.window.render(true);
     }
 
@@ -124,9 +166,84 @@ class MediaLane {
                 : freshest.edge.liveSequence - sample.edge.liveSequence <= 1)) ?? freshest;
     }
 
+    async raceProfiles(feeds, budget) {
+        if (!feeds.length || this.session.signal.aborted) return null;
+        const ready = () => this.preferredBackup(feeds.map(feed => feed.sample).filter(sample => this.advances(sample)));
+        const requests = feeds.map(feed => this.refresh(feed, this.standbys.includes(feed) ? 200 : 1400));
+        const all = Promise.all(requests);
+        const settle = () => Promise.race([all, wait(Math.min(75, budget))]);
+        if (ready()) {
+            if (feeds.length > 1) await settle();
+            return ready();
+        }
+        const first = Promise.any(requests.map(async pending => {
+            const sample = await pending;
+            if (!this.advances(sample)) throw new Error('No usable live segments');
+        })).then(() => true, () => false);
+        // Give similarly fast profiles a brief chance at matching quality or a fresher edge.
+        await Promise.race([wait(budget), first.then(hit => hit ? settle() : null)]);
+        return ready();
+    }
+
+    async findBackup() {
+        const preferred = this.feeds.get(this.preferred);
+        const startup = this.window.lastLive === null;
+        if (preferred) {
+            const warm = await this.raceProfiles([preferred], HANDOFF_BUDGET);
+            if (warm) return warm;
+        }
+        const candidates = [...this.feeds.values()].filter(feed => feed.context !== 'main' && feed !== preferred);
+        const source = candidates.filter(feed => getPublicProfile(feed.context)?.allowSource);
+        if (/^(?:hvc1|hev1|av01)$/.test(this.target.codec)) {
+            const web = source.filter(feed => getPublicProfile(feed.context).platform === 'web');
+            const matching = await this.raceProfiles(web, HANDOFF_BUDGET);
+            if (matching) return matching;
+        }
+        const primary = await this.raceProfiles(source, startup ? STARTUP_BACKUP_BUDGET : 650);
+        if (primary) return primary;
+        const limited = candidates.filter(feed => getPublicProfile(feed.context)?.allowSource === false);
+        return await this.raceProfiles(limited, startup ? 800 : 350) ?? this.stitchSegments();
+    }
+
+    stitchSegments() {
+        const now = performance.now();
+        const last = this.window.window.at(-1);
+        const segments = new Map();
+        let template;
+        // Retain verified live segments from mixed manifests and fill gaps by broadcast sequence.
+        // The primary is visited first so its existing segments win when a backup overlaps.
+        for (const { sample } of this.feeds.values()) {
+            if (!sample?.segments?.length || sample.playlist.ended || now - sample.at > SAMPLE_MAX_AGE ||
+                !fullQuality(sample.variant, this.target)) continue;
+            for (const segment of sample.segments) {
+                if (segments.has(segment.liveSequence) || (last && (segment.liveSequence <= last.sequence ||
+                    !!segment.map !== !!last.segment.map || Math.round(segment.duration) > this.window.targetDuration))) continue;
+                template ??= sample;
+                segments.set(segment.liveSequence, { ...segment, source: sample.context });
+            }
+        }
+        if (!segments.size) return null;
+        const numbers = [...segments.keys()].sort((a, b) => a - b);
+        let start = last ? last.sequence + 1 : numbers.at(-1);
+        if (!last) while (segments.has(start - 1)) start--;
+        const live = [];
+        for (let number = start; segments.has(number); number++) {
+            const segment = segments.get(number);
+            const previous = live.at(-1) ?? last?.segment;
+            if (previous && (!!segment.map !== !!previous.map || (previous.date >= 0 && segment.date >= 0 &&
+                Math.abs(segment.date - previous.date - previous.duration * 1000) > 500))) break;
+            live.push(segment);
+        }
+        if (!live.length) return null;
+        return { context: live.at(-1).source, stitched: true, playlist: {
+            ...template.playlist, ads: false, ended: false, segments: live, hints: [],
+        } };
+    }
+
     async updateMobile() {
         const main = this.feeds.get('main');
-        const backups = [...this.feeds.values()].filter(feed => feed !== main);
+        const active = this.feeds.get(this.preferred);
+        const backups = active && !this.standbys.includes(active) ? [...this.standbys, active] : this.standbys;
         const reads = [this.refresh(main), ...backups.map(feed => this.refresh(feed,
             feed.context === 'site' ? SITE_CHECK_INTERVAL : 1100))];
         const edge = this.window.lastLive;
@@ -154,7 +271,7 @@ class MediaLane {
             return sample;
         })).catch(() => null);
         await Promise.race([advancing, wait(edge === null ? STARTUP_BACKUP_BUDGET : HANDOFF_BUDGET)]);
-        return this.publish(next());
+        return this.publish(next() ?? await this.findBackup());
     }
 
     async update(checkSite) {
@@ -179,16 +296,9 @@ class MediaLane {
         const primary = deadline ? await Promise.race([main, deadline.then(handoff)]) : await main;
         if (this.usable(primary, performance.now())) return this.publish(primary);
 
-        const backups = [...this.feeds.values()].filter(feed => feed.context !== 'main');
-        const reads = backups.map(feed => this.refresh(feed));
-        const activeIndex = backups.findIndex(feed => feed.context === this.window.source);
-        // Give other compatible feeds a brief chance to reach the edge if the warmed feed cannot take over.
-        const all = Promise.all(reads);
-        const ready = reads[activeIndex]?.then(sample => this.usable(sample, performance.now()) ? sample : all) ?? all;
-        const budget = deadline ? HANDOFF_BUDGET : STARTUP_BACKUP_BUDGET;
-        await Promise.race([ready, wait(budget)]);
-        const now = performance.now();
-        return this.publish(this.preferredBackup(backups.map(feed => feed.sample).filter(sample => this.usable(sample, now))));
+        const backup = await this.findBackup();
+        const active = activeBackup?.sample;
+        return this.publish(backup ?? (this.usable(active, performance.now()) ? active : null));
     }
 
     playlist(checkSite) {
@@ -202,6 +312,8 @@ class PlaybackSession {
         this.master = master;
         this.primaryContext = primaryContext;
         this.lookup = lookup;
+        const codecs = { avc1: 'h264', hvc1: 'h265', hev1: 'h265', av01: 'av1' };
+        this.supportedCodecs = [...new Set(master.variants.map(variant => codecs[variant.codec]).filter(Boolean))].join(',');
         this.controller = controller;
         this.signal = controller.signal;
         this.lanes = new Map();
@@ -210,14 +322,16 @@ class PlaybackSession {
     }
 
     getPublicMaster(context) {
+        if (this.signal.aborted) return Promise.resolve(null);
         const entry = this.masters.get(context) ?? {};
         this.masters.set(context, entry);
         if (entry.master) return Promise.resolve(entry.master);
         if (entry.pending) return entry.pending;
         if (performance.now() < (entry.retryAfter ?? 0)) return Promise.resolve(null);
-        entry.pending = this.lookup(context).catch(() => null).then(master => {
+        entry.pending = this.lookup(context, this.supportedCodecs).catch(() => null).then(master => {
             entry.master = master;
-            if (!master) entry.retryAfter = performance.now() + 3000;
+            entry.failures = master ? 0 : (entry.failures ?? 0) + 1;
+            if (!master) entry.retryAfter = performance.now() + (entry.failures > 1 ? 90000 : 3000);
             return master;
         }).finally(() => { entry.pending = null; });
         return entry.pending;

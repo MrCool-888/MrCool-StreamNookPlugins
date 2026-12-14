@@ -1,8 +1,15 @@
 StreamNook plugin adaptation
 ============================
 
-This plugin adapts the playlist parser and broadcast timeline from Twitch
-CleanFeed v1.2.7 (c169fc69dc3378c79107fb5a31e2382ce2aab345).
+Starting with v2.0.0, the ad-blocking engine adapts the public profile waterfall,
+rendition probing, and segment recovery from GiginoTV/Twitch-Adblock v1.4.0:
+https://github.com/GiginoTV/Twitch-Adblock/tree/08373fe5677bf571c6afb208d521fdb8b6363b54
+Copyright (c) 2026 GiginoTV. The full MIT permission notice is retained in
+GiginoTV-Twitch-Adblock-MIT.txt. The port uses StreamNook's Windows and Android
+playback hooks and its existing playlist validation and rendering.
+
+The HLS parser and broadcast timeline also adapt Twitch CleanFeed v1.2.7
+(c169fc69dc3378c79107fb5a31e2382ce2aab345).
 https://github.com/MrCool-888/twitch-cleanfeed/tree/v1.2.7
 Changes include the StreamNook process-plugin transport, local playlist relay,
 public backup selection, and changes to live window timing and continuity.

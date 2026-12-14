@@ -1,7 +1,9 @@
 // Adapted from Twitch CleanFeed v1.2.7 (c169fc6). SPDX-License-Identifier: GPL-3.0-only
-// See NOTICE for the HLS and LiveWindow upstream attribution.
+// Ad boundaries and clean-segment recovery also adapt GiginoTV/Twitch-Adblock v1.4.0.
+// See NOTICE for upstream attribution.
 
 const MAX_SEQUENCE = Number.MAX_SAFE_INTEGER - 256;
+const AD_RANGE = /stitched-ad|twitch-stitched|twitch-ad-quartile|X-TV-TWITCH-AD|SCTE35-OUT|AMAZON-AD/i;
 function attributes(input) {
     const result = Object.create(null);
     let start = 0, quoted = false;
@@ -39,7 +41,15 @@ function sequence(value) {
 function adTitle(title, live) {
     const label = title.trim();
     return /^(?:(?:amazon|dcm)(?:$|\|)|ad(?:$|[-_ ]))/i.test(label) ||
+        /stitched-ad|\|ad\b/i.test(label) ||
         (live && label !== '' && label.toLowerCase() !== 'live');
+}
+function isAdRange(range, live) {
+    if (AD_RANGE.test(range)) return true;
+    // MAF metadata can accompany live video. A creative ID identifies ad media.
+    const source = live && /(?:^|,)CLASS="twitch-stream-source"(?:,|$)/i.test(range) &&
+        /(?:^|,)X-TV-TWITCH-STREAM-SOURCE="([^"]*)"/i.exec(range);
+    return !!source && source[1].toLowerCase() !== 'live';
 }
 function hasAdTags(text, live) {
     if (/^[\t ]*#EXT-X-CUE-OUT/m.test(text)) return true;
@@ -47,17 +57,13 @@ function hasAdTags(text, live) {
         if (adTitle(label, live)) return true;
     }
     for (const [, range] of text.matchAll(/^[\t ]*#EXT-X-DATERANGE:([^\r\n]*)/gm)) {
-        if (/stitched-ad|twitch-stitched|X-TV-TWITCH-AD/.test(range)) return true;
-        // MAF metadata can accompany live video. A creative ID in STREAM-SOURCE identifies ad media.
-        if (live && /(?:^|,)CLASS="twitch-stream-source"(?:,|$)/.test(range)) {
-            const source = /(?:^|,)X-TV-TWITCH-STREAM-SOURCE="([^"]*)"/.exec(range);
-            if (source && source[1].toLowerCase() !== 'live') return true;
-        }
+        if (isAdRange(range, live)) return true;
     }
     return false;
 }
 function adResource(uri) {
-    return /\/(?:adsquared|_404|processing)\//.test(new URL(uri).pathname);
+    const url = new URL(uri);
+    return url.hostname === 'edge.ads.twitch.tv' || /\/(?:adsquared|_404|processing)\//i.test(url.pathname);
 }
 function parse(text, base, knownLive = false) {
     const live = knownLive || /^[\t ]*#EXT-X-TWITCH-LIVE-SEQUENCE:/m.test(text);
@@ -66,6 +72,7 @@ function parse(text, base, knownLive = false) {
     if (text.length > 512 * 1024) { out.supported = false; return out; }
     let seq = null, date = -1, duration = 0, map = null, variant = null, variantTag = null;
     let discontinuity = false, cueOut = false, adSegment = false, labeledLive = false, prefetchDiscontinuity = false;
+    let stitchedBreak = false, sawBlockedSegment = false;
     const value = line => line.slice(line.indexOf(':') + 1);
     try {
         for (const raw of text.split('\n')) {
@@ -78,9 +85,12 @@ function parse(text, base, knownLive = false) {
             else if (line.startsWith('#EXT-X-VERSION:')) out.version = Number(value(line));
             else if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) out.mediaSequence = sequence(value(line));
             else if (line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) seq = sequence(value(line));
-            else if (line === '#EXT-X-DISCONTINUITY') { seq = null; date = -1; discontinuity = true; }
+            else if (line === '#EXT-X-DISCONTINUITY') {
+                if (sawBlockedSegment) stitchedBreak = false;
+                seq = null; date = -1; discontinuity = true;
+            }
             else if (line.startsWith('#EXT-X-CUE-OUT')) { cueOut = true; out.ads = true; }
-            else if (line.startsWith('#EXT-X-CUE-IN')) cueOut = false;
+            else if (line.startsWith('#EXT-X-CUE-IN')) { cueOut = false; stitchedBreak = false; }
             else if (line === '#EXT-X-PREFETCH-DISCONTINUITY') prefetchDiscontinuity = true;
             else if (line.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
                 const uri = resolve(base, value(line));
@@ -108,7 +118,12 @@ function parse(text, base, knownLive = false) {
             else if (/^#EXT-X-(?:BYTERANGE|PART|SKIP|PRELOAD-HINT|SESSION-KEY|DEFINE):/.test(line)) out.supported = false;
             else if (line === '#EXT-X-ENDLIST') out.ended = true;
             else if (line.startsWith('#EXT-X-DATERANGE:')) {
-                attributes(value(line));
+                const range = value(line);
+                attributes(range);
+                if (isAdRange(range, live)) {
+                    stitchedBreak = true;
+                    sawBlockedSegment = false;
+                }
             } else if (!line.startsWith('#')) {
                 const uri = resolve(base, line);
                 if (variant) {
@@ -126,7 +141,11 @@ function parse(text, base, knownLive = false) {
                     if (!(duration > 0 && duration <= 60) || !Number.isFinite(duration)) throw new Error('Invalid segment duration');
                     const blocked = adSegment || adResource(uri) || !!(map && adResource(map));
                     if (blocked) out.ads = true;
-                    out.segments.push({ liveSequence: blocked ? null : seq, uri, duration, map, date, discontinuity, labeledLive });
+                    sawBlockedSegment ||= blocked;
+                    // Inside a mixed feed, require independent live labels and a broadcast sequence.
+                    const verifiedLive = !blocked && !stitchedBreak && labeledLive && seq !== null;
+                    out.segments.push({ liveSequence: blocked ? null : seq, uri, duration, map, date,
+                        discontinuity, labeledLive, verifiedLive });
                     if (seq !== null) seq++;
                     // A programme date also anchors following contiguous live segments.
                     date = date >= 0 && !blocked && seq !== null ? date + Math.round(duration * 1000) : -1;
@@ -162,7 +181,7 @@ function recoverLiveTail(playlist, text) {
             if (!Number.isFinite(start) || !source) return playlist;
             if (source === 'live') liveSince = Math.max(liveSince, start);
             else lastAdSource = Math.max(lastAdSource, start);
-        } else if (attrs.CLASS !== 'twitch-ad-quartile' && /stitched-ad|twitch-stitched|X-TV-TWITCH-AD/.test(range)) {
+        } else if (attrs.CLASS !== 'twitch-ad-quartile' && isAdRange(range, true)) {
             return playlist;
         }
     }
@@ -238,9 +257,11 @@ class LiveWindow {
                 segment = { ...segment, uri: frozen.uri };
             }
             const previous = this.window[this.window.length - 1];
+            const segmentSource = segment.source ?? source;
             const boundary = gap || !!previous && (segment.discontinuity ||
-                (previous.source !== source && !sameMedia) || !sameResource(previous.segment.map, segment.map));
-            this.window.push({ sequence: number, segment, source, date: this.nextDate, discontinuity: boundary });
+                (previous.source !== segmentSource && (segment.source != null || !sameMedia)) ||
+                !sameResource(previous.segment.map, segment.map));
+            this.window.push({ sequence: number, segment, source: segmentSource, date: this.nextDate, discontinuity: boundary });
             if (this.nextDate >= 0) this.nextDate += Math.round(segment.duration * 1000);
             this.seconds += segment.duration;
             while (this.window.length > 1 && (this.window.length > 60 || this.seconds - this.window[0].segment.duration >= 30)) {

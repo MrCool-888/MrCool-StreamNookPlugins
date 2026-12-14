@@ -9,6 +9,7 @@ import test from 'node:test';
 import { startPlaybackServer } from '../src/playback.mjs';
 import { readMaster } from '../src/twitch.mjs';
 import { createMobileResolver, selectQuality } from '../src/mobile.mjs';
+import { loadPublicMaster } from '../src/twitch-master.mjs';
 import { twitchText as browserTwitchText } from '../src/twitch-web.mjs';
 
 const CDN = 'https://example.ttvnw.net';
@@ -62,6 +63,36 @@ test('browser Twitch fetch omits credentials and follows opaque cross-origin red
         assert.equal(options.redirect, 'follow');
         assert.equal(result.url, 'https://video-edge.example.ttvnw.net/live.m3u8');
     } finally { globalThis.fetch = originalFetch; }
+});
+
+test('GiginoTV profiles request public tokens and compatible master codecs from Twitch', async () => {
+    const requests = [];
+    const signal = new AbortController().signal;
+    const readText = async (input, signalForRequest, options) => {
+        assert.equal(signalForRequest, signal);
+        const url = new URL(input);
+        requests.push({ url, options });
+        const text = options?.method === 'POST' ? JSON.stringify({
+            data: { streamPlaybackAccessToken: { value: 'example-token', signature: 'example-signature' } },
+        }) : master('backup');
+        return { text, url };
+    };
+    assert.ok(await loadPublicMaster('example', 'embed-tv', signal, readText, 'h265,h264'));
+    const [token, playback] = requests;
+    assert.equal(token.url.hostname, 'gql.twitch.tv');
+    assert.deepEqual(Object.keys(token.options.headers).sort(), ['Client-ID', 'Content-Type']);
+    assert.deepEqual(JSON.parse(token.options.body).variables, {
+        login: 'example', isLive: true, vodID: '', isVod: false, playerType: 'embed', platform: 'web',
+    });
+    assert.equal(playback.url.hostname, 'usher.ttvnw.net');
+    assert.equal(playback.url.searchParams.get('allow_source'), 'false');
+    assert.equal(playback.url.searchParams.get('supported_codecs'), 'h265,h264');
+    assert.equal(playback.url.searchParams.get('allow_4k'), 'true');
+    assert.equal(playback.url.searchParams.has('play_session_id'), false);
+    assert.ok(await loadPublicMaster('example', 'picture-by-picture-android', signal, readText));
+    assert.equal(JSON.parse(requests[2].options.body).variables.platform, 'android');
+    assert.equal(JSON.parse(requests[2].options.body).variables.playerType, 'picture-by-picture');
+    assert.equal(requests[3].url.searchParams.get('player'), 'twitchandroid');
 });
 test('mobile resolver announces each ad break only after the clean playlist advances', async t => {
     assert.equal(selectQuality(readMaster(master('main')), '1080p60').height, 1080);
@@ -239,6 +270,74 @@ test('selects the freshest clean backup at the same quality and keeps a real bou
     assert.match(result, /fresh\/106\.ts/);
     assert.match(result, /#EXT-X-DISCONTINUITY\n/);
     assert.doesNotMatch(result, /behind\/|adsquared/);
+});
+
+test('the profile waterfall tries another rendition on the limited TV backup after Source profiles fail', async t => {
+    const contexts = [];
+    const requests = [];
+    const server = await startPlaybackServer({
+        loadMaster: async (_channel, context, _signal, codecs) => {
+            contexts.push(context);
+            assert.equal(codecs, 'h264');
+            if (context !== 'embed-tv') return null;
+            return readMaster(master('tv-first') + '\n' + VIDEO + '\n' + CDN + '/tv-second.m3u8');
+        },
+        readText: async url => {
+            const { pathname } = new URL(url);
+            requests.push(pathname);
+            return { url, text: pathname === '/tv-second.m3u8' ? media(103, 105, { path: 'second' }) : AD };
+        },
+    });
+    t.after(() => server.close());
+    const result = await server.resolve({ stream_id: 'solo', channel: 'example', auth_master: master('main') });
+    const url = result.master.split('\n').find(line => line.startsWith('http'));
+    const response = await fetch(url);
+    assert.equal(response.status, 200);
+    const playlist = await response.text();
+    assert.match(playlist, /second\/105\.ts/);
+    assert.doesNotMatch(playlist, /adsquared|stitched-ad/);
+    assert.ok(contexts.indexOf('embed-tv') > contexts.indexOf('site-ps4') && contexts.includes('site-ps4'));
+    assert.deepEqual(requests.filter(path => path.startsWith('/tv-')), ['/tv-first.m3u8', '/tv-second.m3u8']);
+});
+
+test('a stale alternate does not replace the repeating active rendition between segment publications', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const server = await startPlaybackServer({
+        loadMaster: async (_channel, context) => context === 'embed' ?
+            readMaster(master('first') + '\n' + VIDEO + '\n' + CDN + '/second.m3u8') : null,
+        readText: async url => {
+            const { pathname } = new URL(url);
+            const text = pathname === '/first.m3u8' ? media(101, 104) : pathname === '/second.m3u8' ? media(99, 102) : AD;
+            return { url, text };
+        },
+    });
+    t.after(() => server.close());
+    const result = await server.resolve({ stream_id: 'solo', channel: 'example', auth_master: master('main') });
+    const url = result.master.split('\n').find(line => line.startsWith('http'));
+    const before = await (await fetch(url)).text();
+    assert.match(before, /#EXT-X-TWITCH-PREFETCH:/);
+    now += 1500;
+    assert.equal(await (await fetch(url)).text(), before);
+});
+
+test('segment recovery fills a mixed playlist gap using a verified segment from another profile', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = { main: media(100, 102), embed: AD, popout: AD, site: AD };
+    const { load } = await relay(t, feeds);
+    assert.match(await load(), /live\/102\.ts/);
+    const adSegment = '#EXTINF:2,Amazon|test\n' + CDN + '/adsquared/ad.ts';
+    feeds.main = media(103, 105, { hints: false })
+        .replace('#EXTINF:2,live\n' + CDN + '/live/104.ts?session=a', adSegment);
+    feeds.mobile_feed = media(104, 105, { path: 'recovered' })
+        .replace('#EXTINF:2,live\n' + CDN + '/recovered/105.ts?session=a', adSegment);
+    now += 1500;
+    const switched = await load();
+    const uris = switched.split('\n').filter(line => line.startsWith('https:'));
+    assert.deepEqual(uris.slice(-3).map(line => new URL(line).pathname), ['/live/103.ts', '/recovered/104.ts', '/live/105.ts']);
+    assert.doesNotMatch(switched, /adsquared|Amazon|PREFETCH/);
+    assert.equal(switched.match(/#EXT-X-DISCONTINUITY\n/g)?.length, 2);
 });
 
 test('a cold preroll waits for verified live media and a later hold keeps known clean segments', async t => {

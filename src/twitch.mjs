@@ -29,6 +29,6 @@ async function twitchText(input, signal, options = {}) {
     throw new Error('Too many Twitch redirects');
 }
 
-const publicMaster = (channel, context, signal) => loadPublicMaster(channel, context, signal, twitchText);
+const publicMaster = (channel, context, signal, codecs) => loadPublicMaster(channel, context, signal, twitchText, codecs);
 
 export { publicMaster, readMaster, twitchText };

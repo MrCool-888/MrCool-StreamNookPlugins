@@ -1,6 +1,6 @@
 # Twitch CleanFeed for StreamNook
 
-A StreamNook plugin for Twitch live playback on Windows x64 and the StreamNook Android Plugin Preview. It filters detected ads from HLS playlists and uses clean public Twitch feeds during breaks. The playlist URL stays stable during a handoff.
+Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook on Windows x64 and the Android Plugin Preview. It checks multiple public Twitch playback profiles during ad breaks, switches to compatible clean media, and keeps the same player and playlist URL when it switches feeds. [GiginoTV/Twitch-Adblock v1.4.0](https://github.com/GiginoTV/Twitch-Adblock/tree/08373fe5677bf571c6afb208d521fdb8b6363b54)
 
 ## Install from Marketplace
 
@@ -14,6 +14,8 @@ https://raw.githubusercontent.com/MrCool-888/streamnook-cleanfeed/refs/heads/mai
 ```
 
 Open **Discover**, install **Twitch CleanFeed** from **Twitch CleanFeed by MrCool-888**, then enable it under **Installed**. Disable an existing local copy before installing from the source.
+
+If you already installed CleanFeed from this source, choose **Update** on its **Installed** entry to move to 2.0.0. Reopen any Twitch stream that was already playing.
 
 On Android, you can enter the shared URL again to bring a saved source back into the **Sources** list. If you added the earlier Android-only source, remove that entry after adding the shared URL.
 
@@ -44,12 +46,14 @@ Both indicators are on by default. To change them, open **You → Plugins → In
 
 ## How it works
 
-On Windows, the process plugin uses StreamNook's `playback.resolve` hook. It retains the quality ladder received from the host and gives each rendition a loopback media URL. Behind that URL, CleanFeed keeps a forward-only playlist and switches between compatible feeds. A verified recent backup can keep the player moving while the primary playlist refresh is pending. It warms the public embed feed and refreshes the active backup once a handoff occurs. It uses no account credential grants or third-party playback service. [StreamNook playback hooks](https://docs.streamnook.app/api-hooks)
+The shared engine reuses a working backup and checks Source-capable Twitch profiles before profiles with limited quality. The profiles include PlayStation, Android, TV, web, and picture-in-picture. It can try a second compatible rendition from the same profile. When every profile carries ads, it can combine verified live segments from mixed playlists or wait for clean video. Backup requests go directly to Twitch and use anonymous playback tokens. The plugin needs no proxy configuration or access to your Twitch login credentials.
 
-On Android, the plugin keeps backup playlists ready inside StreamNook and switches when one can supply newer clean video. The player downloads complete segments directly from Twitch. Starting with Android Plugin Preview 1.0.15, the player moves back toward your chosen live delay after a stall when new segments arrive.
+The engine keeps backup video within the selected codec and container so the player can continue decoding. For HEVC or AV1 playback it checks compatible web profiles first. Available quality depends on the clean renditions Twitch supplies.
 
-Build the ZIP from a source checkout with `.\scripts\package-windows.ps1`. The script downloads and checks the Node.js v24.20.0 Windows x64 binary. Run the checks with `.\runtime\node.exe --test` from the source folder. See [runtime/LICENSE](./runtime/LICENSE) for the bundled runtime's license and third-party notices. [Node.js distribution files](https://nodejs.org/dist/v24.20.0/)
+On Windows, CleanFeed uses StreamNook’s `playback.resolve` hook and gives each rendition a local playlist URL. On Android, StreamNook supplies the player’s playlists through its plugin API. The player downloads video directly from Twitch on both platforms. Starting with Android Plugin Preview 1.0.15, the player moves back toward your chosen live delay after a stall when new segments arrive. [StreamNook playback hooks](https://docs.streamnook.app/api-hooks)
 
-Verified on Windows with StreamNook 8.10.0. The plugin returned advancing 1080p video during a real preroll, and StreamNook's relay served decodable 1080p60 Source video. The automated tests cover switching feeds and returning to native playback through the same URL.
+For ad blocking in a browser, use GiginoTV’s original userscript. The standalone Twitch CleanFeed browser repository is archived at v1.2.9. [GiginoTV/Twitch-Adblock](https://github.com/GiginoTV/Twitch-Adblock) · [Browser CleanFeed archive](https://github.com/MrCool-888/twitch-cleanfeed)
 
-Adapted from Twitch CleanFeed with playback improvements through v1.2.8. See [LICENSE](./LICENSE), [NOTICE](./NOTICE), and [TwitchAdBlock-MIT.txt](./TwitchAdBlock-MIT.txt) for attribution and terms. [Twitch CleanFeed v1.2.8](https://github.com/MrCool-888/twitch-cleanfeed/tree/v1.2.8)
+Build the Windows ZIP from a source checkout with `.\scripts\package-windows.ps1`. The script downloads and checks the Node.js v24.20.0 Windows x64 binary. Build the Android ZIP with `.\scripts\package-android.ps1 -Esbuild <path-to-esbuild>`. Run the tests from the source folder with `.\runtime\node.exe --test test/*.test.mjs`. [Bundled runtime license and notices](./runtime/LICENSE) · [Node.js distribution files](https://nodejs.org/dist/v24.20.0/)
+
+GiginoTV’s engine is used under the MIT license. CleanFeed and the StreamNook port are distributed under GPL-3.0-only. [GiginoTV MIT license](./GiginoTV-Twitch-Adblock-MIT.txt) · [CleanFeed license](./LICENSE) · [Attribution](./NOTICE)

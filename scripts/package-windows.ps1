@@ -31,6 +31,7 @@ if ((Get-FileHash -LiteralPath $runtime).Hash -ne $nodeSha256) {
 
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $archive = Join-Path $OutputDirectory "twitch-cleanfeed-streamnook-$version-windows.zip"
-$files = @('plugin.toml', 'plugin.cmd', 'src', 'runtime', 'test', 'README.md', 'LICENSE', 'NOTICE', 'TwitchAdBlock-MIT.txt')
+$files = @('plugin.toml', 'plugin.cmd', 'src', 'runtime', 'test', 'README.md', 'LICENSE', 'NOTICE',
+    'TwitchAdBlock-MIT.txt', 'GiginoTV-Twitch-Adblock-MIT.txt')
 Compress-Archive -LiteralPath ($files | ForEach-Object { Join-Path $root $_ }) -DestinationPath $archive
 Get-FileHash -LiteralPath $archive

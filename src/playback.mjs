@@ -91,7 +91,7 @@ async function startPlaybackServer({
             const soloId = args.stream_id === 'solo' ? ++nextSolo : null;
             const controller = new AbortController();
             const signal = AbortSignal.any([controller.signal, shutdown.signal]);
-            const lookup = context => loadMaster(channel, context, signal);
+            const lookup = (context, codecs) => loadMaster(channel, context, signal, codecs);
             let primaryContext = 'host';
             let master = readMaster(args.auth_master);
             if (!master) {

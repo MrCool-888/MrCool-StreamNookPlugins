@@ -50,7 +50,7 @@ function createMobileResolver({ loadMaster, readText, notice }) {
                 oldest.close();
             }
             const controller = new AbortController();
-            const lookup = context => loadMaster(channel, context, controller.signal);
+            const lookup = (context, codecs) => loadMaster(channel, context, controller.signal, codecs);
             let initialized;
             let announced = false;
             const initialize = async () => {
@@ -64,10 +64,10 @@ function createMobileResolver({ loadMaster, readText, notice }) {
                 const target = selectQuality(master, request.quality);
                 if (!target) return null;
                 starting.delete(context);
-                const session = new PlaybackSession(master, context, backup => {
+                const session = new PlaybackSession(master, context, (backup, codecs) => {
                     const pending = starting.get(backup);
                     starting.delete(backup);
-                    return pending ?? lookup(backup);
+                    return pending ?? lookup(backup, codecs);
                 }, controller);
                 const reportAds = blocking => {
                     if (active === state && !controller.signal.aborted) notice?.setStatus?.(state, blocking);
@@ -122,7 +122,7 @@ function activate(api) {
     const readText = createPlaylistTransport(api.playback.fetchTwitchPlaylist);
     const notice = createMobileNotice(api);
     const closePlayback = createMobileResolver({
-        loadMaster: (channel, context, signal) => loadPublicMaster(channel, context, signal, readText),
+        loadMaster: (channel, context, signal, codecs) => loadPublicMaster(channel, context, signal, readText, codecs),
         readText,
         notice,
     })(api);

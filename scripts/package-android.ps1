@@ -20,7 +20,7 @@ try {
     foreach ($file in @('mobile.mjs', 'mobile-notice.mjs', 'core.mjs', 'hls.mjs', 'twitch-master.mjs', 'twitch-web.mjs')) {
         Copy-Item -LiteralPath (Join-Path $root "src/$file") -Destination $source
     }
-    foreach ($notice in @('LICENSE', 'NOTICE', 'TwitchAdBlock-MIT.txt')) {
+    foreach ($notice in @('LICENSE', 'NOTICE', 'TwitchAdBlock-MIT.txt', 'GiginoTV-Twitch-Adblock-MIT.txt')) {
         Copy-Item -LiteralPath (Join-Path $root $notice) -Destination $staging
     }
     $bundle = Join-Path $staging 'cleanfeed-mobile.mjs'

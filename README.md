@@ -1,6 +1,13 @@
-# Twitch CleanFeed for StreamNook
+# StreamNook Plugins
 
-Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook on Windows x64 and the Android Plugin Preview. It checks multiple public Twitch playback profiles during ad breaks, switches to compatible clean media, and keeps the same player and playlist URL when it switches feeds. [GiginoTV/Twitch-Adblock v1.4.0](https://github.com/GiginoTV/Twitch-Adblock/tree/08373fe5677bf571c6afb208d521fdb8b6363b54)
+Add one Marketplace source to install and enable any of these plugins individually.
+
+| Plugin | What it does | Platforms |
+| --- | --- | --- |
+| [Twitch CleanFeed](#twitch-cleanfeed) | Switches to compatible clean media during detected Twitch live ad breaks. | Windows x64, Android Plugin Preview |
+| [Chat Drafts](./companions/README.md#chat-drafts) | Saves reusable chat phrases and inserts one at the cursor for you to send. | Windows x64 |
+| [Screen Shade](./companions/README.md#screen-shade) | Dims the video and optionally adds a warm tint while leaving chat and controls bright. | Windows x64 |
+| [Watch Reminder](./companions/README.md#watch-reminder) | Shows a stretch reminder after your chosen amount of active viewing time. | Windows x64 |
 
 ## Install from Marketplace
 
@@ -10,18 +17,20 @@ Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook o
 Paste the same source URL in either app and confirm the signing key fingerprint shown by StreamNook.
 
 ```text
-https://raw.githubusercontent.com/MrCool-888/streamnook-cleanfeed/refs/heads/main/index.json
+https://raw.githubusercontent.com/MrCool-888/MrCool-StreamNookPlugins/refs/heads/main/index.json
 ```
 
-Open **Discover**, install **Twitch CleanFeed** from **Twitch CleanFeed by MrCool-888**, then enable it under **Installed**. Disable an existing local copy before installing from the source.
+Open **Discover** and choose a plugin from **StreamNook Plugins**. Install it, then enable it under **Installed**. Each plugin has its own settings and can run independently. Disable an existing local copy before installing the same plugin from the source.
+
+## Twitch CleanFeed
+
+Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook. It checks multiple public Twitch playback profiles during ad breaks and keeps the same player and playlist URL when it switches feeds. [GiginoTV/Twitch-Adblock v1.4.0](https://github.com/GiginoTV/Twitch-Adblock/tree/08373fe5677bf571c6afb208d521fdb8b6363b54)
 
 If you already installed CleanFeed from this source, choose **Update** on its **Installed** entry to move to 2.0.0. Reopen any Twitch stream that was already playing.
 
-On Android, you can enter the shared URL again to bring a saved source back into the **Sources** list. If you added the earlier Android-only source, remove that entry after adding the shared URL.
-
 ### Install from a ZIP on Windows
 
-Use StreamNook 8.10.0 or later on Windows x64. The ZIP includes the runtime. [Download the Windows ZIP from Releases](https://github.com/MrCool-888/streamnook-cleanfeed/releases/latest)
+Use StreamNook 8.10.0 or later on Windows x64. The ZIP includes the runtime. [Download Twitch CleanFeed 2.0.0](https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/tag/v2.0.0)
 
 1. In StreamNook, go to **Settings → Plugins → Sources → Develop** and choose **Register a plugin folder**.
 2. Select the folder containing `plugin.toml`. If you downloaded a ZIP, extract it first.
@@ -30,7 +39,7 @@ Use StreamNook 8.10.0 or later on Windows x64. The ZIP includes the runtime. [Do
 
 When upgrading, disable the old copy before registering the new folder. Enable the new copy after registration.
 
-## Ad status on Windows
+### Ad status on Windows
 
 On StreamNook 8.11, the top-left shield notice reads **Ad-free via CleanFeed** while CleanFeed serves the stream. Under **Settings → Integrations**, Twitch CleanFeed shows when it is ready for Twitch live streams, active on the current stream, or off. StreamNook selects one playback integration at a time.
 
@@ -38,13 +47,13 @@ Open the gear on **Settings → Plugins → Installed → Twitch CleanFeed** and
 
 For broadcasts with multiple resolutions, choose **Source** for the broadcaster's original quality. During an ad break, CleanFeed prefers matching resolution and frame rate when that feed is close to the live edge. It can use a compatible lower rendition. If all available feeds carry ads, playback may buffer until clean segments return. Twitch Turbo and channel subscriptions that already provide ad-free playback use StreamNook's normal path.
 
-## Ad-block notices on Android
+### Ad-block notices on Android
 
 A red shield and **Ads blocked by CleanFeed** appear at the top left for four seconds when CleanFeed detects an ad break and delivers fresh clean video. Tap the player to show **Blocking ads** or **No ads detected** at the top right with the playback controls.
 
 Both indicators are on by default. To change them, open **You → Plugins → Installed**, tap the gear for **Twitch CleanFeed**, and switch **Show ad-block notices** on or off. CleanFeed remembers your choice.
 
-## How it works
+### How it works
 
 The shared engine reuses a working backup and checks Source-capable Twitch profiles before profiles with limited quality. The profiles include PlayStation, Android, TV, web, and picture-in-picture. It can try a second compatible rendition from the same profile. When every profile carries ads, it can combine verified live segments from mixed playlists or wait for clean video. Backup requests go directly to Twitch and use anonymous playback tokens. The plugin needs no proxy configuration or access to your Twitch login credentials.
 
@@ -57,3 +66,7 @@ For ad blocking in a browser, use GiginoTV’s original userscript. The standalo
 Build the Windows ZIP from a source checkout with `.\scripts\package-windows.ps1`. The script downloads and checks the Node.js v24.20.0 Windows x64 binary. Build the Android ZIP with `.\scripts\package-android.ps1 -Esbuild <path-to-esbuild>`. Run the tests from the source folder with `.\runtime\node.exe --test test/*.test.mjs`. [Bundled runtime license and notices](./runtime/LICENSE) · [Node.js distribution files](https://nodejs.org/dist/v24.20.0/)
 
 GiginoTV’s engine is used under the MIT license. CleanFeed and the StreamNook port are distributed under GPL-3.0-only. [GiginoTV MIT license](./GiginoTV-Twitch-Adblock-MIT.txt) · [CleanFeed license](./LICENSE) · [Attribution](./NOTICE)
+
+## Contributors
+
+[SDrifter](https://github.com/SDrifter) created Chat Drafts, Screen Shade, and Watch Reminder. The published packages use this repository’s signing key. [Original contribution](https://github.com/MrCool-888/MrCool-StreamNookPlugins/pull/1)

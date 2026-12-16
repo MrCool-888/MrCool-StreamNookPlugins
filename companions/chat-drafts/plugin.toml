@@ -1,0 +1,11 @@
+id = "community.sdrifter.chat-drafts"
+name = "Chat Drafts"
+version = "1.0.0"
+author = "SDrifter"
+tier = "A"
+description = "Save short reusable phrases locally and insert one into the chat composer from the command palette. You decide when to send."
+host_min = "8.10.0"
+
+[runtime]
+kind = "ui"
+entry = "main.mjs"

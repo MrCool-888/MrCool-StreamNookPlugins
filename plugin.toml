@@ -5,7 +5,7 @@ author = "MrCool-888"
 tier = "C"
 description = "Blocks detected Twitch live ads with a playback engine based on GiginoTV's Twitch Adblock."
 host_min = "8.10.0"
-homepage = "https://github.com/MrCool-888/streamnook-cleanfeed"
+homepage = "https://github.com/MrCool-888/MrCool-StreamNookPlugins"
 
 [runtime]
 kind = "process"

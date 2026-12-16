@@ -1,9 +1,9 @@
 {
   "format": 1,
-  "name": "Twitch CleanFeed by MrCool-888",
+  "name": "StreamNook Plugins",
   "operator": "MrCool-888",
   "operator_pubkey": "RWQ5R4L71H6q81yuBVMLhODhaxak5uBnyjKrNhxwnDffFacXhjDszmeS",
-  "generated_at": "2026-12-14T20:52:12Z",
+  "generated_at": "2026-12-16T00:34:16Z",
   "plugins": [
     {
       "id": "community.mrcool-888.cleanfeed",
@@ -11,7 +11,7 @@
       "version": "2.0.0",
       "tier": "C",
       "description": "Blocks detected Twitch live ads with a playback engine based on GiginoTV's Twitch Adblock.",
-      "homepage": "https://github.com/MrCool-888/streamnook-cleanfeed",
+      "homepage": "https://github.com/MrCool-888/MrCool-StreamNookPlugins",
       "host_min": "8.10.0",
       "updated_at": "2026-12-14T20:52:12Z",
       "author": {
@@ -21,29 +21,116 @@
       "platforms": {
         "windows-x86_64": {
           "sha256": "b72a811083469a0fc8dc59e71bf7caf88fb66a5495afeee91cc93f7d66b9b0c9",
-          "url": "https://github.com/MrCool-888/streamnook-cleanfeed/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-windows.zip",
-          "signature_url": "https://github.com/MrCool-888/streamnook-cleanfeed/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-windows.zip.minisig",
+          "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-windows.zip",
+          "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-windows.zip.minisig",
           "size": 36028572
         },
         "android-aarch64": {
           "sha256": "16d5918603aa8c6761283343195e72398e10d89059a1c0ce59a3b936e7e9e9a6",
-          "url": "https://github.com/MrCool-888/streamnook-cleanfeed/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-android.zip",
-          "signature_url": "https://github.com/MrCool-888/streamnook-cleanfeed/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-android.zip.minisig",
+          "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-android.zip",
+          "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-android.zip.minisig",
           "size": 49236
         },
         "android-x86_64": {
           "sha256": "16d5918603aa8c6761283343195e72398e10d89059a1c0ce59a3b936e7e9e9a6",
-          "url": "https://github.com/MrCool-888/streamnook-cleanfeed/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-android.zip",
-          "signature_url": "https://github.com/MrCool-888/streamnook-cleanfeed/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-android.zip.minisig",
+          "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-android.zip",
+          "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-android.zip.minisig",
           "size": 49236
         }
       },
-      "readme_url": "https://raw.githubusercontent.com/MrCool-888/streamnook-cleanfeed/v2.0.0/README.md",
+      "readme_url": "https://raw.githubusercontent.com/MrCool-888/MrCool-StreamNookPlugins/refs/heads/main/README.md",
       "artifact": {
         "sha256": "b72a811083469a0fc8dc59e71bf7caf88fb66a5495afeee91cc93f7d66b9b0c9",
-        "url": "https://github.com/MrCool-888/streamnook-cleanfeed/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-windows.zip",
-        "signature_url": "https://github.com/MrCool-888/streamnook-cleanfeed/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-windows.zip.minisig",
+        "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-windows.zip",
+        "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.0.0/twitch-cleanfeed-streamnook-2.0.0-windows.zip.minisig",
         "size": 36028572
+      }
+    },
+    {
+      "id": "community.sdrifter.chat-drafts",
+      "name": "Chat Drafts",
+      "version": "1.0.0",
+      "tier": "A",
+      "description": "Save short reusable phrases locally and insert one into the chat composer from the command palette. You decide when to send.",
+      "host_min": "8.10.0",
+      "homepage": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/tree/main/companions/chat-drafts",
+      "updated_at": "2026-12-16T00:34:16Z",
+      "author": {
+        "name": "SDrifter",
+        "pubkey": "RWSEHfO3HGNDxESUwWwrFH6eq2FroQtj4nw8spexSwv2BYZJBtcOpHJy"
+      },
+      "platforms": {
+        "windows-x86_64": {
+          "sha256": "5c07957270720ba2ac0a335cc9460cdd6da8984e7411d450ec8c176c7cc06963",
+          "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/desktop-plugins-v1.0.0/streamnook-chat-drafts-1.0.0-windows.zip",
+          "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/desktop-plugins-v1.0.0/streamnook-chat-drafts-1.0.0-windows.zip.minisig",
+          "size": 14682
+        }
+      },
+      "readme_url": "https://raw.githubusercontent.com/MrCool-888/MrCool-StreamNookPlugins/refs/heads/main/companions/README.md",
+      "artifact": {
+        "sha256": "5c07957270720ba2ac0a335cc9460cdd6da8984e7411d450ec8c176c7cc06963",
+        "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/desktop-plugins-v1.0.0/streamnook-chat-drafts-1.0.0-windows.zip",
+        "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/desktop-plugins-v1.0.0/streamnook-chat-drafts-1.0.0-windows.zip.minisig",
+        "size": 14682
+      }
+    },
+    {
+      "id": "community.sdrifter.screen-shade",
+      "name": "Screen Shade",
+      "version": "1.0.0",
+      "tier": "A",
+      "description": "Dim just the video or give it a warm tint without changing the rest of the interface or your display settings.",
+      "host_min": "8.10.0",
+      "homepage": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/tree/main/companions/screen-shade",
+      "updated_at": "2026-12-16T00:34:16Z",
+      "author": {
+        "name": "SDrifter",
+        "pubkey": "RWSEHfO3HGNDxESUwWwrFH6eq2FroQtj4nw8spexSwv2BYZJBtcOpHJy"
+      },
+      "platforms": {
+        "windows-x86_64": {
+          "sha256": "74cafb21fadfdf942582c2d02b4810dd3d3b36acedebdf9eeba5f643b4be524c",
+          "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/desktop-plugins-v1.0.0/streamnook-screen-shade-1.0.0-windows.zip",
+          "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/desktop-plugins-v1.0.0/streamnook-screen-shade-1.0.0-windows.zip.minisig",
+          "size": 13943
+        }
+      },
+      "readme_url": "https://raw.githubusercontent.com/MrCool-888/MrCool-StreamNookPlugins/refs/heads/main/companions/README.md",
+      "artifact": {
+        "sha256": "74cafb21fadfdf942582c2d02b4810dd3d3b36acedebdf9eeba5f643b4be524c",
+        "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/desktop-plugins-v1.0.0/streamnook-screen-shade-1.0.0-windows.zip",
+        "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/desktop-plugins-v1.0.0/streamnook-screen-shade-1.0.0-windows.zip.minisig",
+        "size": 13943
+      }
+    },
+    {
+      "id": "community.sdrifter.watch-reminder",
+      "name": "Watch Reminder",
+      "version": "1.0.0",
+      "tier": "A",
+      "description": "Choose how often to get a quiet stretch reminder. Only active single-stream viewing counts.",
+      "host_min": "8.10.0",
+      "homepage": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/tree/main/companions/watch-reminder",
+      "updated_at": "2026-12-16T00:34:16Z",
+      "author": {
+        "name": "SDrifter",
+        "pubkey": "RWSEHfO3HGNDxESUwWwrFH6eq2FroQtj4nw8spexSwv2BYZJBtcOpHJy"
+      },
+      "platforms": {
+        "windows-x86_64": {
+          "sha256": "c6fd42a23aeb04f391547312bffa023dd5d177beeecee73c9f960dd0887ac6d2",
+          "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/desktop-plugins-v1.0.0/streamnook-watch-reminder-1.0.0-windows.zip",
+          "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/desktop-plugins-v1.0.0/streamnook-watch-reminder-1.0.0-windows.zip.minisig",
+          "size": 14932
+        }
+      },
+      "readme_url": "https://raw.githubusercontent.com/MrCool-888/MrCool-StreamNookPlugins/refs/heads/main/companions/README.md",
+      "artifact": {
+        "sha256": "c6fd42a23aeb04f391547312bffa023dd5d177beeecee73c9f960dd0887ac6d2",
+        "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/desktop-plugins-v1.0.0/streamnook-watch-reminder-1.0.0-windows.zip",
+        "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/desktop-plugins-v1.0.0/streamnook-watch-reminder-1.0.0-windows.zip.minisig",
+        "size": 14932
       }
     }
   ]

@@ -1,0 +1,11 @@
+id = "community.sdrifter.watch-reminder"
+name = "Watch Reminder"
+version = "1.0.0"
+author = "SDrifter"
+tier = "A"
+description = "Choose how often to get a quiet stretch reminder. Only active single-stream viewing counts."
+host_min = "8.10.0"
+
+[runtime]
+kind = "ui"
+entry = "main.mjs"

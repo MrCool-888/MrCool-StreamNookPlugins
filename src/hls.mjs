@@ -293,15 +293,20 @@ class LiveWindow {
             '#EXT-X-MEDIA-SEQUENCE:' + first.sequence, '#EXT-X-DISCONTINUITY-SEQUENCE:' + this.discontinuities];
         if (withHints && !this.ended && Number.isFinite(targetLatency) && targetLatency > 0 &&
             targetLatency < STARTUP_BUFFER) {
+            const lastDuration = this.window.at(-1).segment.duration;
+            // At a sub-segment target, leave the newest complete segment in
+            // reserve when the player reaches its startup seek. Otherwise it
+            // can use its entire first second before Twitch publishes more.
+            const withReserve = targetLatency < lastDuration ? STARTUP_BUFFER + lastDuration : STARTUP_BUFFER;
             let depth = 0;
             for (let i = this.window.length - 1; i >= 0; i--) {
                 const item = this.window[i];
                 depth += item.segment.duration;
-                if (depth >= STARTUP_BUFFER) {
-                    lines.push('#EXT-X-START:TIME-OFFSET=-' + STARTUP_BUFFER + ',PRECISE=NO');
-                    break;
-                }
-                if (item.discontinuity) break;
+                if (depth >= withReserve || item.discontinuity) break;
+            }
+            if (depth >= STARTUP_BUFFER) {
+                const offset = depth >= withReserve ? Number(withReserve.toFixed(3)) : STARTUP_BUFFER;
+                lines.push('#EXT-X-START:TIME-OFFSET=-' + offset + ',PRECISE=NO');
             }
         }
         let lastMap = null;

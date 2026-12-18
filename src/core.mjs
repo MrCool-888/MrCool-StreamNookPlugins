@@ -10,6 +10,8 @@ const SAMPLE_MAX_AGE = 2000;
 const HANDOFF_BUDGET = 250;
 const STARTUP_BACKUP_BUDGET = 1300;
 const STARTUP_SAMPLE_MAX_AGE = 400;
+const EDGE_RECHECK_DELAY = 180;
+const EDGE_RECHECK_TIMEOUT = 250;
 const PROFILE_GRACE = 30;
 const SAME_EDGE_MS = 250;
 const SITE_CHECK_INTERVAL = 2000;
@@ -309,10 +311,27 @@ class MediaLane {
         const now = performance.now();
         if (this.usable(primary, now)) {
             const tail = this.window.window.at(-1)?.segment;
-            if (primary.edge.liveSequence === tail?.liveSequence && now - this.lastAdvanceAt >= tail.duration * 1000) {
-                // A quick response with the same segment leaves the player behind
-                // just as a slow request does once the next segment is due.
-                const fresh = canHandoff(warm.sample) ? warm.sample : await Promise.race([warming, wait(HANDOFF_BUDGET)]);
+            if (!tail || primary.edge.liveSequence !== tail.liveSequence || primary.playlist.ended) return this.publish(primary);
+
+            const age = now - this.lastAdvanceAt;
+            const segmentTime = tail.duration * 1000;
+            if (age >= segmentTime && canHandoff(warm.sample)) return this.publish(warm.sample);
+            const target = this.getTargetLatency?.();
+            if (checkSite && Number.isFinite(target) && target > 0 && target < tail.duration &&
+                age >= segmentTime - EDGE_RECHECK_TIMEOUT) {
+                // A normal reload that lands just before publication can cost
+                // the rest of a sub-segment buffer. Check once before sending
+                // the same edge back and making the player wait another cycle.
+                await wait(EDGE_RECHECK_DELAY);
+                if (canHandoff(warm.sample)) return this.publish(warm.sample);
+                const feed = this.feeds.get(primary.context);
+                const fresh = await Promise.race([this.refresh(feed, 0), wait(EDGE_RECHECK_TIMEOUT)]);
+                if (fresh?.playlist.ads) return this.publish(await this.findBackup());
+                if (this.usable(fresh, performance.now())) return this.publish(fresh);
+                return this.publish(null);
+            }
+            if (age >= segmentTime) {
+                const fresh = await Promise.race([warming, wait(HANDOFF_BUDGET)]);
                 if (canHandoff(fresh)) return this.publish(fresh);
             }
             return this.publish(primary);

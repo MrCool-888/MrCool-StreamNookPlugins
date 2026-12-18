@@ -317,11 +317,14 @@ test('a tight solo target starts with enough published video to clear StreamNook
     const tile = await resolve('tile');
     assert.doesNotMatch(await tile.load(), /#EXT-X-START:/, 'the solo buffering rule is not used in a tile');
 
+    feeds.main = media(102, 104);
+    now = 500;
+    assert.match(await load(), /^#EXT-X-START:TIME-OFFSET=-5\.5,PRECISE=NO$/m, 'one more published segment stays in reserve');
     target = 5;
     assert.doesNotMatch(await load(), /#EXT-X-START:/, 'a wider target already fetches enough and stays in control');
     target = 1;
     feeds.main = AD;
-    now = 500;
+    now = 750;
     assert.doesNotMatch(await load(), /#EXT-X-START:|adsquared/, 'a held window does not advertise a fresh start');
 });
 
@@ -341,9 +344,33 @@ test('the first Windows playlist request reuses the media fetch started during r
     const first = load();
     pending.resolve(media(100, 102));
     const playlist = await first;
-    assert.match(playlist, /^#EXT-X-START:TIME-OFFSET=-3\.5,PRECISE=NO$/m);
+    assert.match(playlist, /^#EXT-X-START:TIME-OFFSET=-5\.5,PRECISE=NO$/m);
     assert.match(playlist, /live\/102\.ts/);
     assert.equal(requests, 1, 'the first request shares the prepared media');
+});
+
+test('tight Windows playback checks once for a segment that was about to publish', async t => {
+    let now = 0;
+    let reads = 0;
+    t.mock.method(performance, 'now', () => now);
+    const mediaReads = [media(100, 102), media(100, 102), media(101, 103), media(101, 103), AD];
+    const { load } = await relay(t, {}, undefined, undefined, {
+        getTargetLatency: () => 1,
+        readText: async url => ({
+            url,
+            text: new URL(url).pathname === '/main.m3u8' ? mediaReads[reads++] ?? AD : AD,
+        }),
+    });
+    assert.match(await load(), /#EXTINF:2,live\n[^\n]+\/102\.ts/);
+    now = 1900;
+    assert.match(await load(), /#EXTINF:2,live\n[^\n]+\/103\.ts/);
+    assert.equal(reads, 3, 'the new segment is delivered on the current player reload');
+
+    now = 3800;
+    const held = await load();
+    assert.equal(reads, 5, 'another repeat gets at most one extra primary read');
+    assert.match(held, /#EXTINF:2,live\n[^\n]+\/103\.ts/);
+    assert.doesNotMatch(held, /adsquared|PREFETCH|#EXT-X-START:/, 'a new ad boundary holds clean segments only');
 });
 
 test('selects the freshest clean backup at the same quality and keeps a real boundary', async t => {
@@ -792,5 +819,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.0.2', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.0.3', hooks: [] }, {}, null, null]);
 });

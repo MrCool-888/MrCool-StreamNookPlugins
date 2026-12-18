@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { setTimeout as delay } from 'node:timers/promises';
 import { PlaybackSession, MediaLane } from './core.mjs';
 import { readMaster, publicMaster, twitchText } from './twitch.mjs';
+import { selectQuality } from './twitch-master.mjs';
 
 const MAX_SESSIONS = 48;
 
 async function startPlaybackServer({
     loadMaster = publicMaster,
     readText = twitchText,
+    getTargetLatency,
     onAdStatus = () => {},
     onPlaybackStatus = () => {},
 } = {}) {
@@ -38,6 +39,19 @@ async function startPlaybackServer({
         onPlaybackStatus({ serving: sid !== null });
     }
 
+    function laneFor(session, index) {
+        let lane = session.lanes.get(index);
+        if (!lane) {
+            lane = new MediaLane(session, session.master.variants[index], readText, blocking => {
+                if (session.soloId === currentSolo && session.activeLane === index && !session.signal.aborted) {
+                    reportAds(blocking);
+                }
+            }, { getTargetLatency: session.soloId === null ? undefined : getTargetLatency });
+            session.lanes.set(index, lane);
+        }
+        return lane;
+    }
+
     const server = createServer(async (request, response) => {
         try {
             const path = request.url.split('?')[0];
@@ -56,15 +70,12 @@ async function startPlaybackServer({
             }
             session.touched = performance.now();
             session.activeLane = index;
-            if (!session.lanes.has(index)) {
-                session.lanes.set(index, new MediaLane(session, target, readText, blocking => {
-                    if (session.soloId === currentSolo && session.activeLane === index && !session.signal.aborted) {
-                        reportAds(blocking);
-                    }
-                }));
+            const lane = laneFor(session, index);
+            const body = await lane.playlist(session.soloId === currentSolo);
+            if (session.soloId === currentSolo && session.activeLane === index && !session.signal.aborted) {
+                reportAds(lane.hasRecentAds());
+                if (body) reportPlayback(match[1]);
             }
-            const body = await session.lanes.get(index).playlist(session.soloId === currentSolo);
-            if (body && session.soloId === currentSolo && !session.signal.aborted) reportPlayback(match[1]);
             response.writeHead(body ? 200 : 503, {
                 'Content-Type': 'application/vnd.apple.mpegurl',
                 'Cache-Control': 'no-store',
@@ -116,6 +127,11 @@ async function startPlaybackServer({
             session.streamId = args.stream_id;
             sessions.set(route, session);
             session.getPublicMaster(primaryContext === 'embed' ? 'popout' : 'embed');
+            if (soloId !== null) {
+                const target = selectQuality(master, args.quality);
+                const index = master.variants.indexOf(target);
+                if (index >= 0) void laneFor(session, index).prime().catch(() => {});
+            }
             const lines = ['#EXTM3U', ...master.groups];
             master.variants.forEach((variant, index) => {
                 lines.push(variant.tag, base + '/' + route + '/' + index + '.m3u8');

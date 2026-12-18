@@ -3,6 +3,10 @@
 // See NOTICE for upstream attribution.
 
 const MAX_SEQUENCE = Number.MAX_SAFE_INTEGER - 256;
+// StreamNook's whole-segment player starts once 3s are buffered, then seeks
+// forward to the selected live target. At a 1s gap it would otherwise start
+// fetching the last segment on its own and wait for a new one to be published.
+const STARTUP_BUFFER = 3.5;
 const AD_RANGE = /stitched-ad|twitch-stitched|twitch-ad-quartile|X-TV-TWITCH-AD|SCTE35-OUT|AMAZON-AD/i;
 function attributes(input) {
     const result = Object.create(null);
@@ -281,12 +285,25 @@ class LiveWindow {
         return true;
     }
 
-    render(withHints) {
+    render(withHints, targetLatency) {
         const first = this.window[0];
         if (!first) return null;
         const version = this.window.some(item => item.segment.map) ? Math.max(6, this.version) : this.version;
         const lines = ['#EXTM3U', '#EXT-X-VERSION:' + version, '#EXT-X-TARGETDURATION:' + this.targetDuration,
             '#EXT-X-MEDIA-SEQUENCE:' + first.sequence, '#EXT-X-DISCONTINUITY-SEQUENCE:' + this.discontinuities];
+        if (withHints && !this.ended && Number.isFinite(targetLatency) && targetLatency > 0 &&
+            targetLatency < STARTUP_BUFFER) {
+            let depth = 0;
+            for (let i = this.window.length - 1; i >= 0; i--) {
+                const item = this.window[i];
+                depth += item.segment.duration;
+                if (depth >= STARTUP_BUFFER) {
+                    lines.push('#EXT-X-START:TIME-OFFSET=-' + STARTUP_BUFFER + ',PRECISE=NO');
+                    break;
+                }
+                if (item.discontinuity) break;
+            }
+        }
         let lastMap = null;
         for (const item of this.window) {
             if (item.discontinuity) lines.push('#EXT-X-DISCONTINUITY');

@@ -26,6 +26,8 @@ Open **Discover** and choose a plugin from **StreamNook Plugins**. Install it, t
 
 Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook. It checks multiple public Twitch playback profiles during ad breaks and keeps the same player and playlist URL when it switches feeds. [GiginoTV/Twitch-Adblock v1.4.0](https://github.com/GiginoTV/Twitch-Adblock/tree/08373fe5677bf571c6afb208d521fdb8b6363b54)
 
+From CleanFeed 2.0.2, enabling the plugin for the first time sets StreamNook’s **Target latency** to **1.0 s**. Later changes in **Settings → Player → Latency & Buffering** are kept. On Windows, CleanFeed reads the saved target and starts fetching the selected playlist while the player opens. With a tight target, it uses already-published video to fill the startup buffer.
+
 If you already installed CleanFeed from this source, choose **Update** on its **Installed** entry to move to 2.0.0. Reopen any Twitch stream that was already playing.
 
 ### Install from a ZIP on Windows
@@ -45,7 +47,7 @@ On StreamNook 8.11, the top-left shield notice reads **Ad-free via CleanFeed** w
 
 Open the gear on **Settings → Plugins → Installed → Twitch CleanFeed** and turn on **Show ad status**. **No ads detected** appears at the left edge of the top-right controls whenever the single-stream player menu is visible. The label reads **Blocking ads** when CleanFeed detects ads in the active stream's primary feed or sees them on Twitch's public website feed while StreamNook uses its own feed. Twitch can serve different ads to different sessions. The switch is off by default, and StreamNook remembers your choice.
 
-For broadcasts with multiple resolutions, choose **Source** for the broadcaster's original quality. During an ad break, CleanFeed prefers matching resolution and frame rate when that feed is close to the live edge. It can use a compatible lower rendition. If all available feeds carry ads, playback may buffer until clean segments return. Twitch Turbo and channel subscriptions that already provide ad-free playback use StreamNook's normal path.
+For broadcasts with multiple resolutions, choose **Source** for the broadcaster’s original quality. During an ad break, CleanFeed prefers the most up-to-date compatible feed and keeps the requested quality when feeds are at nearly the same point. If all available feeds carry ads, playback may buffer until clean segments return. Twitch Turbo and channel subscriptions that already provide ad-free playback use StreamNook's normal path.
 
 ### Ad-block notices on Android
 

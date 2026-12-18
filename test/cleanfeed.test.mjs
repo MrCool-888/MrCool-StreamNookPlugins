@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
@@ -11,6 +13,8 @@ import { readMaster } from '../src/twitch.mjs';
 import { createMobileResolver, selectQuality } from '../src/mobile.mjs';
 import { loadPublicMaster } from '../src/twitch-master.mjs';
 import { twitchText as browserTwitchText } from '../src/twitch-web.mjs';
+import { watchPlayerLatency } from '../src/ui.mjs';
+import { readStartupTarget } from '../src/startup.mjs';
 
 const CDN = 'https://example.ttvnw.net';
 const LIVE_AT = 1760000000000;
@@ -33,12 +37,13 @@ const AD = '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:405\n' +
     '#EXTINF:2,Amazon|test\n' + CDN + '/adsquared/ad.ts\n' +
     '#EXT-X-TWITCH-PREFETCH:' + CDN + '/adsquared/next.ts\n';
 
-async function relay(t, feeds, onAdStatus, onPlaybackStatus) {
+async function relay(t, feeds, onAdStatus, onPlaybackStatus, options) {
     const server = await startPlaybackServer({
         onAdStatus,
         onPlaybackStatus,
         loadMaster: async (_channel, context) => readMaster(master(context)),
         readText: async url => ({ url, text: await feeds[new URL(url).pathname.slice(1, -5)] }),
+        ...options,
     });
     t.after(() => server.close());
     async function resolve(streamId = 'solo') {
@@ -257,6 +262,88 @@ test('a recent advancing backup keeps playback moving while primary refresh is p
     assert.match(handoff, /#EXT-X-MEDIA-SEQUENCE:100\n/);
     assert.match(handoff, /live\/105\.ts\?session=warm/);
     assert.doesNotMatch(handoff, /#EXT-X-DISCONTINUITY\n|adsquared/);
+});
+
+test('Windows takes a clean standby after the primary repeats for a segment', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = { main: media(100, 102), embed: media(100, 102), popout: AD, site: AD };
+    const { load } = await relay(t, feeds);
+    assert.match(await load(), /live\/102\.ts/);
+
+    feeds.embed = media(101, 103, { signed: 'standby' });
+    now = 1500;
+    assert.doesNotMatch(await load(), /103\.ts\?session=standby/, 'normal publication jitter keeps the primary');
+    now = 2100;
+    const advanced = await load();
+    assert.match(advanced, /#EXTINF:2,live\n[^\n]+\/103\.ts\?session=a/);
+    assert.match(advanced, /#EXT-X-TWITCH-PREFETCH:[^\n]+\/104\.ts\?session=standby/);
+});
+
+test('an ad handoff can take compatible video that is one segment closer to live', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = {
+        main: media(100, 102),
+        embed: media(101, 103, { path: 'source-backup' }),
+        site: media(102, 104, { path: 'fresh-backup' }),
+    };
+    const { load } = await relay(t, feeds, undefined, undefined, {
+        loadMaster: async (_channel, context) => {
+            if (!(context in feeds)) return null;
+            const source = master(context);
+            return readMaster(context === 'site' ? source.replace('1920x1080', '1280x720') : source);
+        },
+    });
+    assert.match(await load(), /live\/102\.ts/);
+    feeds.main = AD;
+    now = 250;
+    const switched = await load();
+    assert.match(switched, /#EXTINF:2,live\n[^\n]+\/fresh-backup\/104\.ts/);
+    assert.doesNotMatch(switched, /source-backup|adsquared/);
+});
+
+test('a tight solo target starts with enough published video to clear StreamNook’s buffer gate', async t => {
+    let now = 0;
+    let target = 1;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = { main: media(102, 102), embed: AD, popout: AD, site: AD };
+    const { load, resolve } = await relay(t, feeds, undefined, undefined, { getTargetLatency: () => target });
+    assert.doesNotMatch(await load(), /#EXT-X-START:/, 'one published segment cannot supply the startup buffer');
+
+    feeds.main = media(102, 103);
+    now = 250;
+    assert.match(await load(), /^#EXT-X-START:TIME-OFFSET=-3\.5,PRECISE=NO$/m);
+    const tile = await resolve('tile');
+    assert.doesNotMatch(await tile.load(), /#EXT-X-START:/, 'the solo buffering rule is not used in a tile');
+
+    target = 5;
+    assert.doesNotMatch(await load(), /#EXT-X-START:/, 'a wider target already fetches enough and stays in control');
+    target = 1;
+    feeds.main = AD;
+    now = 500;
+    assert.doesNotMatch(await load(), /#EXT-X-START:|adsquared/, 'a held window does not advertise a fresh start');
+});
+
+test('the first Windows playlist request reuses the media fetch started during resolution', async t => {
+    let requests = 0;
+    const pending = Promise.withResolvers();
+    t.after(() => pending.resolve(AD));
+    const { load } = await relay(t, {}, undefined, undefined, {
+        getTargetLatency: () => 1,
+        readText: async url => {
+            const primary = new URL(url).pathname === '/main.m3u8';
+            if (primary) requests++;
+            return { url, text: primary ? await pending.promise : AD };
+        },
+    });
+    assert.equal(requests, 1, 'resolving the stream starts the request before the player asks for media');
+    const first = load();
+    pending.resolve(media(100, 102));
+    const playlist = await first;
+    assert.match(playlist, /^#EXT-X-START:TIME-OFFSET=-3\.5,PRECISE=NO$/m);
+    assert.match(playlist, /live\/102\.ts/);
+    assert.equal(requests, 1, 'the first request shares the prepared media');
 });
 
 test('selects the freshest clean backup at the same quality and keeps a real boundary', async t => {
@@ -508,7 +595,7 @@ test('the native player notice credits only the CleanFeed resolver and restores 
         ui: { registerOverlay() {} }, settings: { registerPanel() {} } };
     const window = { addEventListener() {}, removeEventListener() {}, clearTimeout };
     const source = await readFile(new URL('../src/ui.mjs', import.meta.url), 'utf8');
-    const dispose = runInNewContext(source.replace('export function activate', 'function activate') + '\nactivate(api);', {
+    const dispose = runInNewContext(source.replace(/^export /gm, '') + '\nactivate(api);', {
         document, api, window, localStorage: { getItem: () => 'false' },
         MutationObserver: class {
             constructor(callback) { onMutation = callback; }
@@ -575,7 +662,7 @@ test('StreamNook 8.11 shows the lifecycle panel and brands its shield card only 
         } },
     };
     const source = await readFile(new URL('../src/ui.mjs', import.meta.url), 'utf8');
-    const dispose = runInNewContext(source.replace('export function activate', 'function activate') + '\nactivate(api);', {
+    const dispose = runInNewContext(source.replace(/^export /gm, '') + '\nactivate(api);', {
         document, api, window, localStorage: { getItem: () => 'false' },
         MutationObserver: class { observe() {} disconnect() {} },
     });
@@ -623,6 +710,69 @@ test('StreamNook 8.11 shows the lifecycle panel and brands its shield card only 
     assert.equal(heading(), 'Ad-free');
 });
 
+test('the first enable sets one second once and keeps subsequent player settings', async t => {
+    const player = { ll_target_latency: 2, autoplay: true, muted: true, max_buffer_length: 120 };
+    const settings = { video_player: player, theme: 'dark' };
+    const patches = [];
+    const targets = [];
+    const listeners = new Map();
+    const previousWindow = globalThis.window;
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    globalThis.window = { __TAURI_INTERNALS__: {
+        async invoke(command, args) {
+            if (command === 'load_settings') return structuredClone(settings);
+            assert.equal(command, 'patch_settings');
+            assert.equal(args.source, null);
+            patches.push(args.patch);
+            Object.assign(settings, args.patch);
+        },
+    } };
+    const api = { events: { async listen(name, callback) {
+        listeners.set(name, callback);
+        return () => listeners.delete(name);
+    } } };
+    const first = watchPlayerLatency(api, target => targets.push(target));
+    await delay(0);
+    assert.deepEqual(patches, [{ cleanfeed_initial_latency_applied: true, video_player: { ...player, ll_target_latency: 1 } }]);
+    assert.deepEqual(targets, [1]);
+    first.dispose();
+
+    settings.video_player.ll_target_latency = 3.2;
+    const next = watchPlayerLatency(api, target => targets.push(target));
+    await delay(0);
+    assert.equal(patches.length, 1);
+    assert.deepEqual(targets, [1, 3.2]);
+    settings.video_player.ll_target_latency = null;
+    listeners.get('streamnook-settings-updated')({ keys: ['video_player'] });
+    await delay(0);
+    assert.deepEqual(targets, [1, 3.2, null]);
+    next.dispose();
+    assert.equal(listeners.size, 0);
+});
+
+test('Windows startup reads the current profile target before the UI loads', async t => {
+    const profile = await mkdtemp(join(tmpdir(), 'cleanfeed-startup-'));
+    t.after(() => rm(profile, { recursive: true, force: true }));
+    const dataDir = join(profile, 'plugins', 'community.mrcool-888.cleanfeed', 'data');
+    await mkdir(dataDir, { recursive: true });
+    const file = join(profile, 'settings.json');
+    assert.equal(await readStartupTarget(dataDir), null);
+    const settings = { video_player: { ll_target_latency: 4.2 } };
+    await writeFile(file, JSON.stringify(settings));
+    assert.equal(await readStartupTarget(dataDir), 1, 'the first enable uses the incoming default');
+
+    settings.cleanfeed_initial_latency_applied = true;
+    await writeFile(file, JSON.stringify(settings));
+    assert.equal(await readStartupTarget(dataDir), 4.2, 'subsequent cold starts respect the saved choice');
+    settings.video_player.ll_target_latency = null;
+    await writeFile(file, JSON.stringify(settings));
+    assert.equal(await readStartupTarget(dataDir), null, 'Auto remains a valid saved choice');
+    assert.equal(await readStartupTarget(profile), null);
+});
+
 test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 5000 }, async () => {
     const root = fileURLToPath(new URL('../', import.meta.url));
     const runtime = fileURLToPath(new URL('../runtime/node.exe', import.meta.url));
@@ -638,8 +788,9 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
     const init = message('initialize', 1, { protocol_version: 1, plugin_id: 'community.mrcool-888.cleanfeed' });
     child.stdin.write(init.subarray(0, 10));
     child.stdin.end(Buffer.concat([init.subarray(10), message('initialized'), message('ping', 2),
-        message('shutdown', 3), message('exit')]));
+        message('invoke_action', 3, { action: 'cleanfeed.set_target_latency', args: { seconds: 1 } }),
+        message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '1.2.17', hooks: [] }, {}, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.0.2', hooks: [] }, {}, null, null]);
 });

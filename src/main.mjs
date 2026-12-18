@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { startPlaybackServer } from './playback.mjs';
+import { readStartupTarget, validateTarget } from './startup.mjs';
 
-const VERSION = '1.2.17';
+const VERSION = '2.0.2';
 const FRAME_LIMIT = 4 * 1024 * 1024;
 
 async function* readFrames(input) {
@@ -36,7 +37,9 @@ function setStatus(slot, value) {
     send(undefined, { method: 'set_status', params: { slot, value } });
 }
 
+let targetLatency = null;
 const playback = await startPlaybackServer({
+    getTargetLatency: () => targetLatency,
     onAdStatus: value => setStatus('cleanfeed.ad-status', value),
     onPlaybackStatus: value => setStatus('cleanfeed.playback', value),
 });
@@ -52,8 +55,12 @@ try {
         if (id === undefined) continue;
         switch (method) {
             case 'initialize':
-                if (params?.protocol_version === 1) send(id, { result: { plugin_version: VERSION, hooks: [] } });
-                else send(id, { error: { code: -32602, message: 'Requires StreamNook plugin protocol v1' } });
+                if (params?.protocol_version === 1) {
+                    targetLatency = await readStartupTarget(params.data_dir);
+                    send(id, { result: { plugin_version: VERSION, hooks: [] } });
+                } else {
+                    send(id, { error: { code: -32602, message: 'Requires StreamNook plugin protocol v1' } });
+                }
                 break;
             case 'ping':
                 send(id, { result: {} });
@@ -66,6 +73,9 @@ try {
                         .catch(() => send(id, { result: { declined: true } }));
                 } else if (params?.action === 'playback.ended') {
                     playback.end(params.args);
+                    send(id, { result: null });
+                } else if (params?.action === 'cleanfeed.set_target_latency') {
+                    targetLatency = validateTarget(params.args?.seconds);
                     send(id, { result: null });
                 } else {
                     send(id, { error: { code: -32601, message: 'Unknown action' } });

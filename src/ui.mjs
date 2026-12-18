@@ -2,6 +2,8 @@
 const PREFERENCE = 'streamnook.cleanfeed.showAdStatus';
 const STATUS_SLOT = 'cleanfeed.ad-status';
 const PLAYBACK_SLOT = 'cleanfeed.playback';
+const INITIAL_TARGET_KEY = 'cleanfeed_initial_latency_applied';
+const INITIAL_TARGET_SECONDS = 1;
 const STATUS_TIMEOUT_MS = 8000;
 const TOGGLE_LABEL = 'Show ad status';
 const PLAYER_CONTAINER = '.video-player-container';
@@ -16,6 +18,63 @@ const LIFECYCLE_LABELS = { starting: 'Starting', retrying: 'Restarting', off: 'O
 function readPreference() {
     try { return localStorage.getItem(PREFERENCE) === 'true'; }
     catch { return false; }
+}
+
+export function playerTarget(settings) {
+    const player = settings?.video_player;
+    if (!player || !Object.hasOwn(player, 'll_target_latency')) return undefined;
+    return settings[INITIAL_TARGET_KEY] === true ? player.ll_target_latency : INITIAL_TARGET_SECONDS;
+}
+
+export function watchPlayerLatency(api, onTarget) {
+    const host = globalThis.window?.__TAURI_INTERNALS__;
+    if (!host?.invoke) return { refresh() {}, dispose() {} };
+
+    let disposed = false;
+    let revision = 0;
+    let unlisten;
+    async function refresh() {
+        const request = ++revision;
+        const current = () => !disposed && request === revision;
+        async function readOrInitialize() {
+            if (!current()) return;
+            const settings = await host.invoke('load_settings');
+            const target = playerTarget(settings);
+            if (!current() || target === undefined || settings[INITIAL_TARGET_KEY] === true) return target;
+
+            // Persist the one-time marker with the setting. The host replaces
+            // whole settings groups, so carry forward the current player options.
+            const patch = { [INITIAL_TARGET_KEY]: true };
+            const player = settings.video_player;
+            if (player.ll_target_latency !== target) {
+                patch.video_player = { ...player, ll_target_latency: target };
+            }
+            await host.invoke('patch_settings', { patch, source: null });
+            return target;
+        }
+        try {
+            const locks = globalThis.navigator?.locks;
+            const target = locks ? await locks.request(INITIAL_TARGET_KEY, readOrInitialize) : await readOrInitialize();
+            if (current() && target !== undefined) await onTarget(target);
+        } catch {
+            if (current()) api.log?.warn?.('Could not synchronize the player latency target.');
+        }
+    }
+
+    api.events.listen('streamnook-settings-updated', update => {
+        if (!disposed && update?.keys?.includes('video_player')) void refresh();
+    }).then(stop => {
+        if (disposed) stop?.();
+        else unlisten = stop;
+    }).catch(() => {});
+    void refresh();
+    return {
+        refresh,
+        dispose() {
+            disposed = true;
+            unlisten?.();
+        },
+    };
 }
 
 function paragraphText(element) {
@@ -117,6 +176,12 @@ export function activate(api) {
     let refreshId = 0;
     const isServing = () => state.serving && state.provider === api.pluginId && state.runtime === 'on';
     const notice = mountResolutionNotice(isServing);
+    const latency = watchPlayerLatency(api, target => {
+        if (state.runtime !== 'on') return;
+        return window.__TAURI_INTERNALS__.invoke('plugins_invoke_action', {
+            action: 'cleanfeed.set_target_latency', args: { seconds: target },
+        });
+    });
 
     function update(changes) {
         if (Object.keys(changes).every(key => changes[key] === state[key])) return;
@@ -138,6 +203,7 @@ export function activate(api) {
             const plugin = plugins.find(plugin => plugin.id === api.pluginId);
             const runtime = plugin?.status?.state ?? (plugin?.running ? 'on' : plugin?.enabled ? 'starting' : 'off');
             update(runtime === 'on' ? { runtime, provider } : { runtime, provider, serving: false, adSession: null });
+            if (runtime === 'on') void latency.refresh();
         } catch (error) {
             if (disposed || id !== refreshId) return;
             update({ runtime: 'unknown', provider: null });
@@ -223,6 +289,7 @@ export function activate(api) {
 
     return () => {
         disposed = true;
+        latency.dispose();
         notice.dispose();
         window.clearTimeout(adExpiration);
         window.clearTimeout(playbackExpiration);

@@ -58,6 +58,21 @@ function readMaster(text, base = USHER) {
     return { groups, variants: playlist.variants };
 }
 
+function selectQuality(master, quality) {
+    const requested = typeof quality === 'string' ? quality.trim().toLowerCase() : '';
+    const videos = master.variants.filter(variant => variant.height > 0);
+    const variants = [...(videos.length ? videos : master.variants)].sort((a, b) =>
+        a.height - b.height || a.width - b.width || a.frameRate - b.frameRate || a.bandwidth - b.bandwidth);
+    if (!variants.length) return null;
+    if (requested === 'audio_only') return master.variants.find(variant => variant.height === 0) ?? variants[0];
+    if (requested === 'worst') return variants[0];
+    const match = /^(\d{3,4})(?:p(\d{2,3})?)?\b/.exec(requested);
+    if (!match) return variants.at(-1);
+    const height = Number(match[1]);
+    const fps = Number(match[2] || 0);
+    return variants.findLast(variant => variant.height <= height && (!fps || variant.frameRate <= fps)) ?? variants[0];
+}
+
 async function loadPublicMaster(channel, context, signal, readText, supportedCodecs) {
     const profile = getPublicProfile(context);
     if (!profile || typeof channel !== 'string' || !/^[a-z0-9_]{1,25}$/.test(channel)) return null;
@@ -91,4 +106,4 @@ async function loadPublicMaster(channel, context, signal, readText, supportedCod
     return readMaster(playback.text, playback.url);
 }
 
-export { USHER, MAX_PLAYLIST_BYTES, BACKUP_PROFILES, getPublicProfile, loadPublicMaster, readMaster };
+export { USHER, MAX_PLAYLIST_BYTES, BACKUP_PROFILES, getPublicProfile, loadPublicMaster, readMaster, selectQuality };

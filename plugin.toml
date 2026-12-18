@@ -1,9 +1,9 @@
 id = "community.mrcool-888.cleanfeed"
 name = "Twitch CleanFeed"
-version = "2.0.0"
+version = "2.0.2"
 author = "MrCool-888"
 tier = "C"
-description = "Blocks detected Twitch live ads with a playback engine based on GiginoTV's Twitch Adblock."
+description = "Blocks detected Twitch live ads and sets a 1-second live target the first time CleanFeed is enabled."
 host_min = "8.10.0"
 homepage = "https://github.com/MrCool-888/MrCool-StreamNookPlugins"
 
@@ -18,6 +18,6 @@ ui_entry = "src/ui.mjs"
 network = "external"
 
 [contributes]
-actions = ["playback.resolve", "playback.ended"]
+actions = ["playback.resolve", "playback.ended", "cleanfeed.set_target_latency"]
 provides = ["playback.resolve"]
 status = ["cleanfeed.ad-status", "cleanfeed.playback"]

@@ -17,7 +17,7 @@ try {
     Copy-Item -LiteralPath $manifest -Destination (Join-Path $staging 'plugin.toml')
     $source = Join-Path $staging 'src'
     New-Item -ItemType Directory -Path $source | Out-Null
-    foreach ($file in @('mobile.mjs', 'mobile-notice.mjs', 'core.mjs', 'hls.mjs', 'twitch-master.mjs', 'twitch-web.mjs')) {
+    foreach ($file in @('mobile.mjs', 'mobile-notice.mjs', 'core.mjs', 'hls.mjs', 'twitch-master.mjs', 'twitch-web.mjs', 'ui.mjs')) {
         Copy-Item -LiteralPath (Join-Path $root "src/$file") -Destination $source
     }
     foreach ($notice in @('LICENSE', 'NOTICE', 'TwitchAdBlock-MIT.txt', 'GiginoTV-Twitch-Adblock-MIT.txt')) {

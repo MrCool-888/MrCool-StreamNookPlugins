@@ -9,6 +9,9 @@ const BACKUPS = [...new Set([...STANDBYS, ...BACKUP_PROFILES])];
 const SAMPLE_MAX_AGE = 2000;
 const HANDOFF_BUDGET = 250;
 const STARTUP_BACKUP_BUDGET = 1300;
+const STARTUP_SAMPLE_MAX_AGE = 400;
+const PROFILE_GRACE = 30;
+const SAME_EDGE_MS = 250;
 const SITE_CHECK_INTERVAL = 2000;
 const AD_EVIDENCE_MAX_AGE = 6000;
 
@@ -32,21 +35,26 @@ function fullQuality(variant, target) {
         (!target.frameRate || variant.frameRate >= target.frameRate - 0.1);
 }
 
+function edgeTimeDifference(a, b) {
+    return (a.date - b.date) + (a.duration - b.duration) * 1000;
+}
+
 function compareEdge(a, b) {
     if (a.edge.date >= 0 && b.edge.date >= 0) {
-        const difference = (a.edge.date - b.edge.date) + (a.edge.duration - b.edge.duration) * 1000;
+        const difference = edgeTimeDifference(a.edge, b.edge);
         if (Math.abs(difference) > 50) return difference;
     }
     return a.edge.liveSequence - b.edge.liveSequence;
 }
 
 class MediaLane {
-    constructor(session, target, readText, reportAds, { keepBackupsWarm = false } = {}) {
+    constructor(session, target, readText, reportAds, { keepBackupsWarm = false, getTargetLatency } = {}) {
         this.target = target;
         this.session = session;
         this.readText = readText;
         this.reportAds = reportAds;
         this.keepBackupsWarm = keepBackupsWarm;
+        this.getTargetLatency = getTargetLatency;
         this.window = new LiveWindow();
         this.feeds = new Map(['main', ...BACKUPS.filter(context => context !== session.primaryContext)]
             .map(context => [context, { context, attemptAt: -Infinity, adSeenAt: -Infinity, sample: null, pending: null }]));
@@ -152,18 +160,18 @@ class MediaLane {
             this.lastAdvanceAt = performance.now();
             if (sample.context !== 'main' && !sample.stitched) this.preferred = sample.context;
         }
-        return this.window.render(true);
+        return this.window.render(true, this.getTargetLatency?.());
     }
 
     preferredBackup(candidates) {
         candidates.sort((a, b) => compareEdge(b, a));
         const freshest = candidates[0];
         if (!freshest) return null;
-        // Keep the requested picture when it is within one segment of the freshest feed.
+        // Prefer matching quality at the same edge, without trading a whole segment for it.
         return candidates.find(sample => fullQuality(sample.variant, this.target) &&
             (freshest.edge.date >= 0 && sample.edge.date >= 0
-                ? compareEdge(freshest, sample) <= freshest.edge.duration * 1000 + 50
-                : freshest.edge.liveSequence - sample.edge.liveSequence <= 1)) ?? freshest;
+                ? edgeTimeDifference(freshest.edge, sample.edge) <= SAME_EDGE_MS
+                : freshest.edge.liveSequence === sample.edge.liveSequence)) ?? freshest;
     }
 
     async raceProfiles(feeds, budget) {
@@ -171,7 +179,7 @@ class MediaLane {
         const ready = () => this.preferredBackup(feeds.map(feed => feed.sample).filter(sample => this.advances(sample)));
         const requests = feeds.map(feed => this.refresh(feed, this.standbys.includes(feed) ? 200 : 1400));
         const all = Promise.all(requests);
-        const settle = () => Promise.race([all, wait(Math.min(75, budget))]);
+        const settle = () => Promise.race([all, wait(Math.min(PROFILE_GRACE, budget))]);
         if (ready()) {
             if (feeds.length > 1) await settle();
             return ready();
@@ -189,10 +197,12 @@ class MediaLane {
         const preferred = this.feeds.get(this.preferred);
         const startup = this.window.lastLive === null;
         if (preferred) {
-            const warm = await this.raceProfiles([preferred], HANDOFF_BUDGET);
+            // An open backup can lag through another ad transition. Give the warm
+            // standbys the same recovery window instead of waiting on it alone.
+            const warm = await this.raceProfiles([...new Set([preferred, ...this.standbys])], HANDOFF_BUDGET);
             if (warm) return warm;
         }
-        const candidates = [...this.feeds.values()].filter(feed => feed.context !== 'main' && feed !== preferred);
+        const candidates = [...this.feeds.values()].filter(feed => feed.context !== 'main');
         const source = candidates.filter(feed => getPublicProfile(feed.context)?.allowSource);
         if (/^(?:hvc1|hev1|av01)$/.test(this.target.codec)) {
             const web = source.filter(feed => getPublicProfile(feed.context).platform === 'web');
@@ -276,29 +286,45 @@ class MediaLane {
 
     async update(checkSite) {
         if (this.keepBackupsWarm) return this.updateMobile();
-        const main = this.refresh(this.feeds.get('main'));
+        const mainFeed = this.feeds.get('main');
+        const prepared = mainFeed.sample;
+        const main = this.refresh(mainFeed);
         const activeBackup = this.window.source === 'main' ? null : this.feeds.get(this.window.source);
         const warm = activeBackup ?? this.feeds.get('embed') ?? this.feeds.get('popout');
         const warming = this.refresh(warm, 1100);
         const site = this.feeds.get('site');
         // The host often uses an embed feed even when the normal Twitch site has a preroll.
         if (checkSite && site) this.refresh(site, SITE_CHECK_INTERVAL);
-        const deadline = this.window.lastLive === null ? null : wait(HANDOFF_BUDGET);
+        if (this.window.lastLive === null && this.advances(prepared) &&
+            performance.now() - prepared.at <= STARTUP_SAMPLE_MAX_AGE) return this.publish(prepared);
+        const canHandoff = sample => this.advances(sample) &&
+            (sample.context === this.window.source || fullQuality(sample.variant, this.target));
         const handoff = async () => {
-            const advances = sample => this.usable(sample, performance.now()) &&
-                sample.edge.liveSequence > this.window.lastLive &&
-                (sample.context === this.window.source || fullQuality(sample.variant, this.target));
-            if (advances(warm.sample)) return warm.sample;
+            if (canHandoff(warm.sample)) return warm.sample;
             const sample = await warming;
-            return advances(sample) ? sample : main;
+            return canHandoff(sample) ? sample : main;
         };
         // While the main request is pending, a verified warm feed can keep the existing player moving.
-        const primary = deadline ? await Promise.race([main, deadline.then(handoff)]) : await main;
-        if (this.usable(primary, performance.now())) return this.publish(primary);
+        const primary = await Promise.race([main, wait(HANDOFF_BUDGET).then(handoff)]);
+        const now = performance.now();
+        if (this.usable(primary, now)) {
+            const tail = this.window.window.at(-1)?.segment;
+            if (primary.edge.liveSequence === tail?.liveSequence && now - this.lastAdvanceAt >= tail.duration * 1000) {
+                // A quick response with the same segment leaves the player behind
+                // just as a slow request does once the next segment is due.
+                const fresh = canHandoff(warm.sample) ? warm.sample : await Promise.race([warming, wait(HANDOFF_BUDGET)]);
+                if (canHandoff(fresh)) return this.publish(fresh);
+            }
+            return this.publish(primary);
+        }
 
         const backup = await this.findBackup();
         const active = activeBackup?.sample;
         return this.publish(backup ?? (this.usable(active, performance.now()) ? active : null));
+    }
+
+    prime() {
+        return this.refresh(this.feeds.get('main'));
     }
 
     playlist(checkSite) {

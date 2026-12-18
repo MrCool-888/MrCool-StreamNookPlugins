@@ -1,25 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { MediaLane, PlaybackSession } from './core.mjs';
 import { createMobileNotice } from './mobile-notice.mjs';
-import { loadPublicMaster } from './twitch-master.mjs';
+import { loadPublicMaster, selectQuality } from './twitch-master.mjs';
 import { createPlaylistTransport } from './twitch-web.mjs';
+import { watchPlayerLatency } from './ui.mjs';
 
 const MAX_SESSIONS = 48;
-
-function selectQuality(master, quality) {
-    const requested = typeof quality === 'string' ? quality.trim().toLowerCase() : '';
-    const videos = master.variants.filter(variant => variant.height > 0);
-    const variants = [...(videos.length ? videos : master.variants)].sort((a, b) =>
-        a.height - b.height || a.width - b.width || a.frameRate - b.frameRate || a.bandwidth - b.bandwidth);
-    if (!variants.length) return null;
-    if (requested === 'audio_only') return master.variants.find(variant => variant.height === 0) ?? variants[0];
-    if (requested === 'worst') return variants[0];
-    const match = /^(\d{3,4})(?:p(\d{2,3})?)?\b/.exec(requested);
-    if (!match) return variants.at(-1);
-    const height = Number(match[1]);
-    const fps = Number(match[2] || 0);
-    return variants.findLast(variant => variant.height <= height && (!fps || variant.frameRate <= fps)) ?? variants[0];
-}
 
 function withAbort(promise, signal) {
     if (!signal) return promise;
@@ -37,7 +23,7 @@ function withAbort(promise, signal) {
     });
 }
 
-function createMobileResolver({ loadMaster, readText, notice }) {
+function createMobileResolver({ loadMaster, readText, notice, getTargetLatency }) {
     return function register(api) {
         if (!api.playback) return;
         const sessions = new Set();
@@ -72,7 +58,7 @@ function createMobileResolver({ loadMaster, readText, notice }) {
                 const reportAds = blocking => {
                     if (active === state && !controller.signal.aborted) notice?.setStatus?.(state, blocking);
                 };
-                return new MediaLane(session, target, readText, reportAds, { keepBackupsWarm: true });
+                return new MediaLane(session, target, readText, reportAds, { keepBackupsWarm: true, getTargetLatency });
             };
             const state = {
                 close() {
@@ -121,12 +107,16 @@ function activate(api) {
     if (typeof api.playback?.fetchTwitchPlaylist !== 'function') return;
     const readText = createPlaylistTransport(api.playback.fetchTwitchPlaylist);
     const notice = createMobileNotice(api);
+    let targetLatency;
+    const latency = watchPlayerLatency(api, target => { targetLatency = target; });
     const closePlayback = createMobileResolver({
         loadMaster: (channel, context, signal, codecs) => loadPublicMaster(channel, context, signal, readText, codecs),
         readText,
         notice,
+        getTargetLatency: () => targetLatency,
     })(api);
     return () => {
+        latency.dispose();
         closePlayback();
         notice.dispose();
     };

@@ -8,6 +8,7 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 $manifest = Join-Path $root 'plugin.android.toml'
 $version = [regex]::Match((Get-Content -LiteralPath $manifest -Raw), '(?m)^version = "(\d+\.\d+\.\d+)"').Groups[1].Value
 if (-not $version) { throw 'The Android plugin manifest is missing a version.' }
+$esbuildPath = (Get-Command -Name $Esbuild -CommandType Application -ErrorAction Stop).Source
 
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $archive = Join-Path $OutputDirectory "twitch-cleanfeed-streamnook-$version-android.zip"
@@ -23,9 +24,14 @@ try {
     foreach ($notice in @('LICENSE', 'NOTICE', 'TwitchAdBlock-MIT.txt', 'GiginoTV-Twitch-Adblock-MIT.txt')) {
         Copy-Item -LiteralPath (Join-Path $root $notice) -Destination $staging
     }
-    $bundle = Join-Path $staging 'cleanfeed-mobile.mjs'
-    & $Esbuild (Join-Path $source 'mobile.mjs') --bundle --format=esm --platform=browser --target=chrome116 "--outfile=$bundle"
-    if ($LASTEXITCODE -ne 0) { throw 'Bundling the Android plugin failed.' }
+    # esbuild labels modules relative to its working directory.
+    Push-Location -LiteralPath $staging
+    try {
+        & $esbuildPath './src/mobile.mjs' --bundle --format=esm --platform=browser --target=chrome116 '--outfile=cleanfeed-mobile.mjs'
+        if ($LASTEXITCODE -ne 0) { throw 'Bundling the Android plugin failed.' }
+    } finally {
+        Pop-Location
+    }
     Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $archive -Force
     Get-FileHash -LiteralPath $archive
 } finally {

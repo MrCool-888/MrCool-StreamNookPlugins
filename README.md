@@ -26,17 +26,17 @@ Open **Discover** and choose a plugin from **StreamNook Plugins**. Install it, t
 
 Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook. It checks multiple public Twitch playback profiles during ad breaks and keeps the same player and playlist URL when it switches feeds. [GiginoTV/Twitch-Adblock v1.4.0](https://github.com/GiginoTV/Twitch-Adblock/tree/08373fe5677bf571c6afb208d521fdb8b6363b54)
 
-From CleanFeed 2.0.2, enabling the plugin for the first time sets StreamNook’s **Target latency** to **1.0 s**. Later changes in **Settings → Player → Latency & Buffering** are kept. On Windows, CleanFeed reads the saved target and starts fetching the selected playlist while the player opens. With a tight target, it uses already-published video to fill the startup buffer.
+CleanFeed sets StreamNook’s **Target latency** to **1.0 s** the first time it initializes this setting. Later changes in **Settings → Player → Latency & Buffering** are kept. On Windows, CleanFeed reads the saved target and starts fetching the selected playlist while the player opens. With a tight target, it uses already-published video to fill the startup buffer.
 
 CleanFeed keeps an extra published segment ready at startup when the target is about one segment and enough clean video is available. During Windows playback, it can check again when a playlist reload arrives just before the next segment is published.
 
 On Windows, CleanFeed 2.0.7 leaves more video buffered when starting a live stream with a tight target. After another segment loads and playback settles, it can catch up once toward the chosen target. Manual pauses and seeks take priority.
 
-If you already installed CleanFeed from this source, choose **Update** on its **Installed** entry to move to 2.0.0. Reopen any Twitch stream that was already playing.
+If you already installed CleanFeed from this source, choose **Update** on its **Installed** entry to move to 2.0.7. Reopen any Twitch stream that was already playing.
 
 ### Install from a ZIP on Windows
 
-Use StreamNook 8.10.0 or later on Windows x64. The ZIP includes the runtime. [Download Twitch CleanFeed 2.0.0](https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/tag/v2.0.0)
+Use StreamNook 8.10.0 or later on Windows x64. The ZIP includes the runtime. [Download Twitch CleanFeed 2.0.7](https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/tag/v2.0.7)
 
 1. In StreamNook, go to **Settings → Plugins → Sources → Develop** and choose **Register a plugin folder**.
 2. Select the folder containing `plugin.toml`. If you downloaded a ZIP, extract it first.

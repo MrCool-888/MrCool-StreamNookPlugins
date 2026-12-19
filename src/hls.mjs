@@ -7,6 +7,7 @@ const MAX_SEQUENCE = Number.MAX_SAFE_INTEGER - 256;
 // forward to the selected live target. At a 1s gap it would otherwise start
 // fetching the last segment on its own and wait for a new one to be published.
 const STARTUP_BUFFER = 3.5;
+const SEGMENT_DURATION_MARGIN = 0.15;
 const AD_RANGE = /stitched-ad|twitch-stitched|twitch-ad-quartile|X-TV-TWITCH-AD|SCTE35-OUT|AMAZON-AD/i;
 function attributes(input) {
     const result = Object.create(null);
@@ -206,6 +207,10 @@ function sameResource(first, second) {
     return a.origin === b.origin && a.pathname === b.pathname;
 }
 
+function isOneSegmentTarget(target, duration) {
+    return Number.isFinite(target) && target > 0 && target <= duration + SEGMENT_DURATION_MARGIN;
+}
+
 class LiveWindow {
     constructor() {
         this.window = [];
@@ -294,10 +299,10 @@ class LiveWindow {
         if (withHints && !this.ended && Number.isFinite(targetLatency) && targetLatency > 0 &&
             targetLatency < STARTUP_BUFFER) {
             const lastDuration = this.window.at(-1).segment.duration;
-            // At a sub-segment target, leave the newest complete segment in
+            // At a target near one segment, leave the newest complete segment in
             // reserve when the player reaches its startup seek. Otherwise it
             // can use its entire first second before Twitch publishes more.
-            const withReserve = targetLatency < lastDuration ? STARTUP_BUFFER + lastDuration : STARTUP_BUFFER;
+            const withReserve = isOneSegmentTarget(targetLatency, lastDuration) ? STARTUP_BUFFER + lastDuration : STARTUP_BUFFER;
             let depth = 0;
             for (let i = this.window.length - 1; i >= 0; i--) {
                 const item = this.window[i];
@@ -336,4 +341,4 @@ class LiveWindow {
     }
 }
 
-export { parse, recoverLiveTail, attributes, resolve, LiveWindow };
+export { parse, recoverLiveTail, attributes, resolve, isOneSegmentTarget, LiveWindow };

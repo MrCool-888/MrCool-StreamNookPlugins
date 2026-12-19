@@ -7,6 +7,14 @@ const INITIAL_TARGET_SECONDS = 1;
 const STATUS_TIMEOUT_MS = 8000;
 const TOGGLE_LABEL = 'Show ad status';
 const PLAYER_CONTAINER = '.video-player-container';
+const STARTUP_SETTLE_MS = 600;
+const STARTUP_WINDOW_MS = 7000;
+const MIN_STARTUP_JUMP_SECS = 0.75;
+const MIN_FORWARD_BUFFER_SECS = 2;
+const UNPUBLISHED_FORWARD_BUFFER_SECS = 3;
+const PUBLISHED_REFILL_SECS = 1;
+const FIRST_PLAY_BUFFER_SECS = 3.5;
+const INITIAL_SEEK_TOLERANCE_SECS = 0.25;
 const LEGACY_TITLE = 'Ad-free via plugin';
 const LEGACY_DETAIL = 'An installed plugin resolved this stream through CleanFeed.';
 const HOST_TITLE = 'Ad-free';
@@ -40,29 +48,34 @@ export function watchPlayerLatency(api, onTarget) {
             if (!current()) return;
             const settings = await host.invoke('load_settings');
             const target = playerTarget(settings);
-            if (!current() || target === undefined || settings[INITIAL_TARGET_KEY] === true) return target;
-
-            // Persist the one-time marker with the setting. The host replaces
-            // whole settings groups, so carry forward the current player options.
-            const patch = { [INITIAL_TARGET_KEY]: true };
+            if (!current() || target === undefined) return;
             const player = settings.video_player;
-            if (player.ll_target_latency !== target) {
-                patch.video_player = { ...player, ll_target_latency: target };
+            if (settings[INITIAL_TARGET_KEY] !== true) {
+                // Persist the one-time marker with the setting. The host replaces
+                // whole settings groups, so carry forward the current player options.
+                const patch = { [INITIAL_TARGET_KEY]: true };
+                if (player.ll_target_latency !== target) {
+                    patch.video_player = { ...player, ll_target_latency: target };
+                }
+                await host.invoke('patch_settings', { patch, source: null });
             }
-            await host.invoke('patch_settings', { patch, source: null });
-            return target;
+            return {
+                target,
+                startsAtLive: player.autoplay !== false && player.continue_watching_live !== true,
+                diagnostics: settings.error_reporting_enabled === true,
+            };
         }
         try {
             const locks = globalThis.navigator?.locks;
-            const target = locks ? await locks.request(INITIAL_TARGET_KEY, readOrInitialize) : await readOrInitialize();
-            if (current() && target !== undefined) await onTarget(target);
+            const result = locks ? await locks.request(INITIAL_TARGET_KEY, readOrInitialize) : await readOrInitialize();
+            if (current() && result) await onTarget(result.target, result.startsAtLive, result.diagnostics);
         } catch {
             if (current()) api.log?.warn?.('Could not synchronize the player latency target.');
         }
     }
 
     api.events.listen('streamnook-settings-updated', update => {
-        if (!disposed && update?.keys?.includes('video_player')) void refresh();
+        if (!disposed && update?.keys?.some(key => key === 'video_player' || key === 'error_reporting_enabled')) void refresh();
     }).then(stop => {
         if (disposed) stop?.();
         else unlisten = stop;
@@ -166,6 +179,164 @@ function mountBadge(isBlocking) {
     };
 }
 
+export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
+    const sources = new WeakMap();
+    const playerSelector = PLAYER_CONTAINER + ' video';
+    const mediaPrototype = globalThis.HTMLMediaElement?.prototype;
+    // StreamNook exposes the buffered end as duration for the live seek bar.
+    const nativeDuration = mediaPrototype && Object.getOwnPropertyDescriptor(mediaPrototype, 'duration')?.get;
+    const isLive = video => (nativeDuration ? nativeDuration.call(video) : video.duration) === Infinity;
+    let startup;
+
+    function sourceFor(video) {
+        const id = video?.currentSrc;
+        if (!id || video !== document.querySelector(playerSelector)) return;
+        let source = sources.get(video);
+        if (source?.id !== id) {
+            source = { id, started: false, manual: false, reserveEnd: null, pendingSeek: null };
+            sources.set(video, source);
+        }
+        return source;
+    }
+
+    function preserveInitialBuffer(video) {
+        if (!isServing() || video?.paused !== false || !isLive(video) || video.played.length) return;
+        const source = sourceFor(video);
+        if (!source || source.started || source.manual || source.reserveEnd !== null) return;
+        const target = getTarget();
+        if (!Number.isFinite(target) || target <= 0 || target >= FIRST_PLAY_BUFFER_SECS) return;
+
+        const buffer = video.buffered;
+        const last = buffer.length - 1;
+        if (last < 0) return;
+        const end = buffer.end(last);
+        // StreamNook's whole-segment startup gate seeks to the buffered end
+        // minus the target. Before any frame plays, keep part of the first
+        // segment as well so the very first refill can arrive in time.
+        if (Math.abs(end - video.currentTime - target) > INITIAL_SEEK_TOLERANCE_SECS) return;
+        const position = Math.max(buffer.start(last) + 0.05, end - FIRST_PLAY_BUFFER_SECS);
+        if (video.currentTime - position < MIN_STARTUP_JUMP_SECS) return;
+
+        source.reserveEnd = end;
+        source.pendingSeek = position;
+        video.currentTime = position;
+        log(`Kept ${(end - position).toFixed(2)}s of video buffered for first playback`);
+    }
+
+    function arm(video, firstPlaying = false) {
+        const source = sourceFor(video);
+        if (!source || source.started || source.manual || video.paused) return;
+
+        // The UI module can receive its first status after the first playing
+        // event. Include that case without treating a later resume as startup.
+        let played = 0;
+        for (let i = 0; i < video.played.length; i++) {
+            played += video.played.end(i) - video.played.start(i);
+        }
+        if (!firstPlaying && played <= 0) return;
+        source.started = true;
+        if (played > 2) return;
+        const now = performance.now();
+        startup = { video, source, startedAt: now, readyAt: now };
+        const buffer = video.buffered;
+        if (isServing() && isLive(video) && buffer.length) {
+            log(`Live playback started with ${(buffer.end(buffer.length - 1) - video.currentTime).toFixed(2)}s buffered ahead`);
+        }
+    }
+
+    function catchUp() {
+        if (!startup) return;
+        const { video, source, startedAt, readyAt } = startup;
+        const now = performance.now();
+        if (now - startedAt > STARTUP_WINDOW_MS || !video.isConnected || video.currentSrc !== source.id ||
+            video.paused || video.ended || video !== document.querySelector(playerSelector)) {
+            startup = null;
+            return;
+        }
+        if (readyAt === null || now - readyAt < STARTUP_SETTLE_MS || video.seeking || !isServing() ||
+            !isLive(video) || video.readyState < 3) return;
+        const target = getTarget();
+        if (!Number.isFinite(target) || target <= 0) return;
+
+        const buffer = video.buffered;
+        const last = buffer.length - 1;
+        if (last < 0 || video.currentTime < buffer.start(last)) return;
+        const end = buffer.end(last);
+        // Keep the initial headroom until playback has received another append.
+        if (source.reserveEnd !== null && end - source.reserveEnd < MIN_STARTUP_JUMP_SECS) return;
+        const seekable = video.seekable;
+        // The live seekable range can include a published segment the player
+        // hasn't downloaded yet. Leave more buffer until it can refill.
+        const publishedEnd = seekable?.length ? seekable.end(seekable.length - 1) : end;
+        const reserve = publishedEnd - end >= PUBLISHED_REFILL_SECS ? MIN_FORWARD_BUFFER_SECS : UNPUBLISHED_FORWARD_BUFFER_SECS;
+        const position = end - Math.max(target, reserve);
+        if (Number.isFinite(position) && position >= video.currentTime + MIN_STARTUP_JUMP_SECS) {
+            startup = null;
+            const advance = position - video.currentTime;
+            video.currentTime = position;
+            log(`Caught up ${advance.toFixed(2)}s after playback settled, with ${(end - position).toFixed(2)}s buffered ahead`);
+        }
+    }
+
+    function cancel({ target }) {
+        if (startup?.video === target) startup = null;
+    }
+    function tick({ target }) {
+        if (startup?.video === target) catchUp();
+    }
+    function onSeek({ target }) {
+        const source = sourceFor(target);
+        if (source && source.pendingSeek !== null &&
+            Math.abs(target.currentTime - source.pendingSeek) <= INITIAL_SEEK_TOLERANCE_SECS) return;
+        cancel({ target });
+        preserveInitialBuffer(target);
+    }
+    function onUserInput(event) {
+        if (!event.isTrusted || (event.type === 'pointerdown' && !event.target?.closest?.(PLAYER_CONTAINER))) return;
+        const video = document.querySelector(playerSelector);
+        const source = sourceFor(video);
+        if (source) source.manual = true;
+        cancel({ target: video });
+    }
+    const listeners = {
+        play: ({ target }) => preserveInitialBuffer(target),
+        playing: ({ target }) => {
+            if (startup?.video === target && startup.source.id === target.currentSrc && startup.readyAt === null) {
+                startup.readyAt = performance.now();
+            } else {
+                arm(target, true);
+            }
+            tick({ target });
+        },
+        waiting: ({ target }) => {
+            if (startup?.video === target) startup.readyAt = null;
+        },
+        timeupdate: tick,
+        progress: tick,
+        pause: cancel,
+        seeking: onSeek,
+        seeked: ({ target }) => {
+            const source = sources.get(target);
+            if (source) source.pendingSeek = null;
+        },
+        pointerdown: onUserInput,
+        keydown: onUserInput,
+        emptied: cancel,
+    };
+    for (const [event, handler] of Object.entries(listeners)) document.addEventListener(event, handler, true);
+    return {
+        refresh() {
+            if (!isServing()) return;
+            arm(document.querySelector(playerSelector));
+            catchUp();
+        },
+        dispose() {
+            startup = null;
+            for (const [event, handler] of Object.entries(listeners)) document.removeEventListener(event, handler, true);
+        },
+    };
+}
+
 export function activate(api) {
     const { createElement: h, useEffect, useSyncExternalStore } = api.libs.react;
     const { SettingsRow, Toggle } = api.components;
@@ -174,9 +345,19 @@ export function activate(api) {
     let adExpiration, playbackExpiration;
     let disposed = false;
     let refreshId = 0;
+    let startupTarget = null;
+    let startupDiagnostics = false;
     const isServing = () => state.serving && state.provider === api.pluginId && state.runtime === 'on';
     const notice = mountResolutionNotice(isServing);
-    const latency = watchPlayerLatency(api, target => {
+    const startup = mountStartupCatchup(isServing, () => startupTarget, message => {
+        if (startupDiagnostics) {
+            void window.__TAURI_INTERNALS__.invoke('log_frontend_diag', { message: '[CleanFeed] ' + message }).catch(() => {});
+        }
+    });
+    const latency = watchPlayerLatency(api, (target, startsAtLive, diagnostics) => {
+        startupTarget = startsAtLive ? target : null;
+        startupDiagnostics = diagnostics;
+        startup.refresh();
         if (state.runtime !== 'on') return;
         return window.__TAURI_INTERNALS__.invoke('plugins_invoke_action', {
             action: 'cleanfeed.set_target_latency', args: { seconds: target },
@@ -187,7 +368,10 @@ export function activate(api) {
         if (Object.keys(changes).every(key => changes[key] === state[key])) return;
         const wasServing = isServing();
         state = { ...state, ...changes };
-        if (wasServing !== isServing()) notice.refresh();
+        if (wasServing !== isServing()) {
+            notice.refresh();
+            startup.refresh();
+        }
         for (const refresh of subscribers) refresh();
     }
 
@@ -289,6 +473,7 @@ export function activate(api) {
 
     return () => {
         disposed = true;
+        startup.dispose();
         latency.dispose();
         notice.dispose();
         window.clearTimeout(adExpiration);

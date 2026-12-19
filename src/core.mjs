@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Backup profile waterfall, rendition probing and segment recovery adapt GiginoTV/Twitch-Adblock v1.4.0.
-import { LiveWindow, parse, recoverLiveTail } from './hls.mjs';
+import { LiveWindow, isOneSegmentTarget, parse, recoverLiveTail } from './hls.mjs';
 import { BACKUP_PROFILES, getPublicProfile } from './twitch-master.mjs';
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms).unref?.());
@@ -317,10 +317,10 @@ class MediaLane {
             const segmentTime = tail.duration * 1000;
             if (age >= segmentTime && canHandoff(warm.sample)) return this.publish(warm.sample);
             const target = this.getTargetLatency?.();
-            if (checkSite && Number.isFinite(target) && target > 0 && target < tail.duration &&
+            if (checkSite && isOneSegmentTarget(target, tail.duration) &&
                 age >= segmentTime - EDGE_RECHECK_TIMEOUT) {
                 // A normal reload that lands just before publication can cost
-                // the rest of a sub-segment buffer. Check once before sending
+                // the rest of a one-segment buffer. Check once before sending
                 // the same edge back and making the player wait another cycle.
                 await wait(EDGE_RECHECK_DELAY);
                 if (canHandoff(warm.sample)) return this.publish(warm.sample);

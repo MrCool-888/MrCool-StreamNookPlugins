@@ -305,7 +305,7 @@ test('an ad handoff can take compatible video that is one segment closer to live
 
 test('a tight solo target starts with enough published video to clear StreamNook’s buffer gate', async t => {
     let now = 0;
-    let target = 1;
+    let target = 2;
     t.mock.method(performance, 'now', () => now);
     const feeds = { main: media(102, 102), embed: AD, popout: AD, site: AD };
     const { load, resolve } = await relay(t, feeds, undefined, undefined, { getTargetLatency: () => target });
@@ -319,7 +319,7 @@ test('a tight solo target starts with enough published video to clear StreamNook
 
     feeds.main = media(102, 104);
     now = 500;
-    assert.match(await load(), /^#EXT-X-START:TIME-OFFSET=-5\.5,PRECISE=NO$/m, 'one more published segment stays in reserve');
+    assert.match(await load(), /^#EXT-X-START:TIME-OFFSET=-5\.5,PRECISE=NO$/m, 'a two-second segment stays in reserve at the two-second target');
     target = 5;
     assert.doesNotMatch(await load(), /#EXT-X-START:/, 'a wider target already fetches enough and stays in control');
     target = 1;
@@ -355,7 +355,7 @@ test('tight Windows playback checks once for a segment that was about to publish
     t.mock.method(performance, 'now', () => now);
     const mediaReads = [media(100, 102), media(100, 102), media(101, 103), media(101, 103), AD];
     const { load } = await relay(t, {}, undefined, undefined, {
-        getTargetLatency: () => 1,
+        getTargetLatency: () => 2,
         readText: async url => ({
             url,
             text: new URL(url).pathname === '/main.m3u8' ? mediaReads[reads++] ?? AD : AD,
@@ -613,6 +613,8 @@ test('the native player notice credits only the CleanFeed resolver and restores 
     let onMutation, disconnected = false;
     const document = {
         documentElement: {},
+        addEventListener() {},
+        removeEventListener() {},
         querySelectorAll: selector => {
             assert.equal(selector, '.video-player-container p');
             return [prior.heading, prior.description, own.heading, own.description];
@@ -659,7 +661,21 @@ test('StreamNook 8.11 shows the lifecycle panel and brands its shield card only 
     const turbo = paragraph('Ad-free via Twitch Turbo');
     title.nextElementSibling = detail;
     turbo.nextElementSibling = paragraph('Playing straight from Twitch.');
-    const document = { documentElement: {}, querySelectorAll: () => [title, detail, turbo, turbo.nextElementSibling] };
+    let now = 0;
+    const playerEvents = new Map();
+    const video = {
+        currentSrc: 'player-a', currentTime: 24, duration: Infinity, readyState: 3,
+        isConnected: true, paused: false, seeking: false,
+        played: { length: 1, start: () => 23, end: () => 24 }, buffered: { length: 1, start: () => 20, end: () => 29 },
+        seekable: { length: 1, end: () => 31 },
+    };
+    const document = {
+        documentElement: {},
+        addEventListener: (type, handler) => playerEvents.set(type, handler),
+        removeEventListener: type => playerEvents.delete(type),
+        querySelector: () => video,
+        querySelectorAll: () => [title, detail, turbo, turbo.nextElementSibling],
+    };
     const pluginId = 'community.mrcool-888.cleanfeed';
     const listeners = new Map();
     const timers = new Set();
@@ -671,6 +687,12 @@ test('StreamNook 8.11 shows the lifecycle panel and brands its shield card only 
         __TAURI_INTERNALS__: {
             async invoke(command, args) {
                 if (command === 'plugins_list') return [{ id: pluginId, status: { state: runtime } }];
+                if (command === 'load_settings') return { cleanfeed_initial_latency_applied: true, video_player: { ll_target_latency: 2 } };
+                if (command === 'plugins_invoke_action') {
+                    assert.equal(args.action, 'cleanfeed.set_target_latency');
+                    assert.equal(args.args.seconds, 2);
+                    return;
+                }
                 assert.equal(command, 'plugins_provides');
                 assert.equal(args.feature, 'playback.resolve');
                 return provider;
@@ -691,6 +713,7 @@ test('StreamNook 8.11 shows the lifecycle panel and brands its shield card only 
     const source = await readFile(new URL('../src/ui.mjs', import.meta.url), 'utf8');
     const dispose = runInNewContext(source.replace(/^export /gm, '') + '\nactivate(api);', {
         document, api, window, localStorage: { getItem: () => 'false' },
+        performance: { now: () => now },
         MutationObserver: class { observe() {} disconnect() {} },
     });
     const label = () => panel().join('');
@@ -714,6 +737,9 @@ test('StreamNook 8.11 shows the lifecycle panel and brands its shield card only 
     assert.equal(heading(), 'Ad-free via CleanFeed');
     assert.equal(detail.firstChild.data, 'Ads are blocked on this stream.');
     assert.equal(turbo.firstChild.data, 'Ad-free via Twitch Turbo');
+    now += 600;
+    playerEvents.get('timeupdate')({ target: video });
+    assert.equal(video.currentTime, 27, 'the selected plugin catches up once after a live start');
 
     status(false);
     assert.equal(heading(), 'Ad-free');
@@ -726,6 +752,12 @@ test('StreamNook 8.11 shows the lifecycle panel and brands its shield card only 
     status(true);
     assert.equal(label(), 'Another playback integration is selected');
     assert.equal(heading(), 'Ad-free');
+    video.currentSrc = 'player-b';
+    video.currentTime = 24;
+    playerEvents.get('playing')({ target: video });
+    now += 600;
+    playerEvents.get('timeupdate')({ target: video });
+    assert.equal(video.currentTime, 24, 'catch-up is inactive under another provider');
     await setRuntime('retrying', null);
     assert.equal(label(), 'Restarting');
     await setRuntime('off');
@@ -819,5 +851,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.0.3', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.0.7', hooks: [] }, {}, null, null]);
 });

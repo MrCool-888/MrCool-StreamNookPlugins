@@ -28,7 +28,9 @@ Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook. 
 
 From CleanFeed 2.0.2, enabling the plugin for the first time sets StreamNook’s **Target latency** to **1.0 s**. Later changes in **Settings → Player → Latency & Buffering** are kept. On Windows, CleanFeed reads the saved target and starts fetching the selected playlist while the player opens. With a tight target, it uses already-published video to fill the startup buffer.
 
-CleanFeed 2.0.3 keeps an extra published segment ready at startup when the target is shorter than one segment and enough clean video is available. During Windows playback, it can check again when a playlist reload arrives just before the next segment is published.
+CleanFeed keeps an extra published segment ready at startup when the target is about one segment and enough clean video is available. During Windows playback, it can check again when a playlist reload arrives just before the next segment is published.
+
+On Windows, CleanFeed 2.0.7 leaves more video buffered when starting a live stream with a tight target. After another segment loads and playback settles, it can catch up once toward the chosen target. Manual pauses and seeks take priority.
 
 If you already installed CleanFeed from this source, choose **Update** on its **Installed** entry to move to 2.0.0. Reopen any Twitch stream that was already playing.
 

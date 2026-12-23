@@ -1,6 +1,12 @@
 StreamNook plugin adaptation
 ============================
 
+The v2.1.0 playback checks and recovery behavior were independently implemented
+with reference to PlugPlayStudio/twitch-adblock v2.1.1 (9e998b0):
+https://github.com/PlugPlayStudio/twitch-adblock/releases/tag/v2.1.1
+These include cross-profile media clock verification, bounded caches, stalled
+backup rotation, seek recovery, and coalesced settings updates.
+
 Starting with v2.0.0, the ad-blocking engine adapts the public profile waterfall,
 rendition probing, and segment recovery from GiginoTV/Twitch-Adblock v1.4.0:
 https://github.com/GiginoTV/Twitch-Adblock/tree/08373fe5677bf571c6afb208d521fdb8b6363b54

@@ -33,7 +33,7 @@ function setup(t, options = {}) {
     globalThis.document = document;
     let now = 100;
     t.mock.method(performance, 'now', () => now);
-    const catchup = mountStartupCatchup(options.isServing ?? (() => true), options.getTarget ?? (() => 2));
+    const catchup = mountStartupCatchup(options.isServing ?? (() => true), options.getTarget ?? (() => 2), options.log ?? (() => {}));
     t.after(() => {
         if (listeners.size) catchup.dispose();
         if (originalDocument === undefined) delete globalThis.document;
@@ -76,6 +76,7 @@ test('the first native seek leaves more playable video and catch-up waits for an
     s.video.seekable = ranges([[24, 32]]);
     s.emit('timeupdate');
     assert.equal(s.video.currentTime, 28);
+    s.emit('seeked');
     s.emit('seeking');
     assert.equal(s.video.currentTime, 28, 'later seeks are never moved backward');
 
@@ -84,6 +85,40 @@ test('the first native seek leaves more playable video and catch-up waits for an
     s.video.mediaDuration = 150;
     s.emit('play');
     assert.equal(s.video.currentTime, 28, 'finite recordings are left alone');
+});
+
+test('a throwing automated catch-up seek is abandoned without reporting success or retrying', t => {
+    const messages = [];
+    const s = setup(t, { log: message => messages.push(message) });
+    s.emit('playing');
+    s.advance(600);
+    Object.defineProperty(s.video, 'currentTime', {
+        configurable: true,
+        get: () => 24,
+        set: () => { throw new Error('seek rejected'); },
+    });
+    s.emit('timeupdate');
+    s.emit('timeupdate');
+    assert.equal(messages.some(message => message.startsWith('Caught up')), false);
+});
+
+test('an automated seek that ends before readyState 3 resumes startup observation', t => {
+    const s = setup(t);
+    s.emit('playing');
+    s.advance(600);
+    s.emit('timeupdate');
+    assert.equal(s.video.currentTime, 27);
+    s.video.readyState = 2;
+    s.emit('seeked');
+    s.advance(1000);
+    s.emit('timeupdate');
+    assert.equal(s.video.currentTime, 27, 'waits for playback readiness after the seek');
+    s.video.readyState = 3;
+    s.emit('playing');
+    s.advance(600);
+    s.video.buffered = ranges([[20, 33]]);
+    s.emit('progress');
+    assert.equal(s.video.currentTime, 31);
 });
 
 test('the play event can protect startup, but only for an automatic live seek on CleanFeed', t => {
@@ -172,7 +207,7 @@ test('catch-up waits for a continuous buffer and respects a larger configured ta
     assert.equal(s.video.currentTime, 26);
 });
 
-test('catch-up waits for playback to settle again and keeps a larger buffer at the published edge', t => {
+test('catch-up waits for playback to settle and honors two seconds even when seekable ends at the buffer', t => {
     const s = setup(t, { video: { seekable: ranges([[20, 29]]) } });
     s.emit('playing');
     s.advance(300);
@@ -187,7 +222,32 @@ test('catch-up waits for playback to settle again and keeps a larger buffer at t
     assert.equal(s.video.currentTime, 24);
     s.advance(1);
     s.emit('timeupdate');
-    assert.equal(s.video.currentTime, 26, 'leaves three seconds when the next segment is still due');
+    assert.equal(s.video.currentTime, 27, 'does not silently add a second to the target');
+});
+
+test('a long stall can recover excess delay once after playback settles, without overriding a pause', t => {
+    const s = setup(t);
+    s.emit('playing');
+    s.advance(8000);
+    s.emit('timeupdate');
+    s.emit('waiting');
+    s.advance(3000);
+    s.emit('playing');
+    s.advance(600);
+    s.emit('timeupdate');
+    assert.equal(s.video.currentTime, 27);
+    s.emit('seeked');
+    s.video.buffered = ranges([[20, 35]]);
+    s.emit('waiting');
+    s.advance(2000);
+    s.emit('pause');
+    s.emit('playing');
+    s.emit('waiting');
+    s.advance(2000);
+    s.emit('playing');
+    s.advance(600);
+    s.emit('timeupdate');
+    assert.equal(s.video.currentTime, 27);
 });
 
 test('a pause or seek cancels catch-up for the current source', t => {

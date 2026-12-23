@@ -1,6 +1,6 @@
 id = "community.mrcool-888.cleanfeed"
 name = "Twitch CleanFeed"
-version = "2.0.7"
+version = "2.1.0"
 author = "MrCool-888"
 tier = "C"
 description = "Blocks detected Twitch live ads and sets a 1-second live target the first time CleanFeed is enabled."
@@ -18,6 +18,6 @@ ui_entry = "src/ui.mjs"
 network = "external"
 
 [contributes]
-actions = ["playback.resolve", "playback.ended", "cleanfeed.set_target_latency"]
+actions = ["playback.resolve", "playback.ended", "cleanfeed.set-target-latency", "cleanfeed.stalled"]
 provides = ["playback.resolve"]
 status = ["cleanfeed.ad-status", "cleanfeed.playback"]

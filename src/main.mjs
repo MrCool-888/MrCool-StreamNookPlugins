@@ -2,7 +2,7 @@
 import { startPlaybackServer } from './playback.mjs';
 import { readStartupTarget, validateTarget } from './startup.mjs';
 
-const VERSION = '2.0.7';
+const VERSION = '2.1.0';
 const FRAME_LIMIT = 4 * 1024 * 1024;
 
 async function* readFrames(input) {
@@ -74,7 +74,10 @@ try {
                 } else if (params?.action === 'playback.ended') {
                     playback.end(params.args);
                     send(id, { result: null });
-                } else if (params?.action === 'cleanfeed.set_target_latency') {
+                } else if (params?.action === 'cleanfeed.stalled') {
+                    playback.stalled(params.args);
+                    send(id, { result: null });
+                } else if (params?.action === 'cleanfeed.set-target-latency') {
                     targetLatency = validateTarget(params.args?.seconds);
                     send(id, { result: null });
                 } else {

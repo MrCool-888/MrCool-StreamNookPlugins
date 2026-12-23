@@ -4,12 +4,14 @@ import { createServer } from 'node:http';
 import { PlaybackSession, MediaLane } from './core.mjs';
 import { readMaster, publicMaster, twitchText } from './twitch.mjs';
 import { selectQuality } from './twitch-master.mjs';
+import { readPrefix as twitchPrefix } from './timeline.mjs';
 
 const MAX_SESSIONS = 48;
 
 async function startPlaybackServer({
     loadMaster = publicMaster,
     readText = twitchText,
+    readPrefix = readText === twitchText ? twitchPrefix : undefined,
     getTargetLatency,
     onAdStatus = () => {},
     onPlaybackStatus = () => {},
@@ -21,6 +23,7 @@ async function startPlaybackServer({
     let blockingAds = false;
     let lastStatusAt = -Infinity;
     let servingSolo = null;
+    let lastHandoff;
     let lastPlaybackAt = -Infinity;
 
     function reportAds(blocking) {
@@ -31,12 +34,20 @@ async function startPlaybackServer({
         onAdStatus({ blocking, session: currentSolo });
     }
 
+    function handoffId(session) {
+        const lane = session?.lanes.get(session.activeLane);
+        if (!lane?.window.source || lane.window.source === 'main') return;
+        return [session.soloId, session.activeLane, lane.handoff].join(':');
+    }
+
     function reportPlayback(sid) {
         const now = performance.now();
-        if (sid === servingSolo && (sid === null || now - lastPlaybackAt < 2000)) return;
+        const handoff = handoffId(sessions.get(sid));
+        if (sid === servingSolo && lastHandoff === handoff && (sid === null || now - lastPlaybackAt < 2000)) return;
+        lastHandoff = handoff;
         servingSolo = sid;
         lastPlaybackAt = now;
-        onPlaybackStatus({ serving: sid !== null });
+        onPlaybackStatus(handoff ? { serving: true, handoff } : { serving: sid !== null });
     }
 
     function laneFor(session, index) {
@@ -46,7 +57,7 @@ async function startPlaybackServer({
                 if (session.soloId === currentSolo && session.activeLane === index && !session.signal.aborted) {
                     reportAds(blocking);
                 }
-            }, { getTargetLatency: session.soloId === null ? undefined : getTargetLatency });
+            }, { getTargetLatency: session.soloId === null ? undefined : getTargetLatency, readPrefix });
             session.lanes.set(index, lane);
         }
         return lane;
@@ -139,6 +150,12 @@ async function startPlaybackServer({
             // StreamNook uses the label as playback provenance in its native notice.
             return { master: lines.join('\n') + '\n', base, region: 'CleanFeed', sid: route };
         },
+        stalled(args) {
+            const session = sessions.get(servingSolo);
+            if (!args?.handoff || session?.soloId !== currentSolo || args.handoff !== handoffId(session)) return;
+            const lane = session.lanes.get(session.activeLane);
+            lane.coolDown(lane.window.source);
+        },
         end(args) {
             const session = sessions.get(args?.sid);
             if (!session || session.streamId !== args.stream_id) return;
@@ -151,6 +168,7 @@ async function startPlaybackServer({
             reportAds(false);
             reportPlayback(null);
             shutdown.abort();
+            for (const session of sessions.values()) session.controller.abort();
             sessions.clear();
             await new Promise(done => {
                 server.close(done);

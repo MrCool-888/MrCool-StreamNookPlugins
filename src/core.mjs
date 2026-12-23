@@ -2,6 +2,7 @@
 // Backup profile waterfall, rendition probing and segment recovery adapt GiginoTV/Twitch-Adblock v1.4.0.
 import { LiveWindow, isOneSegmentTarget, parse, recoverLiveTail } from './hls.mjs';
 import { BACKUP_PROFILES, getPublicProfile } from './twitch-master.mjs';
+import { Timeline } from './timeline.mjs';
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms).unref?.());
 const STANDBYS = ['embed', 'popout', 'site'];
@@ -16,6 +17,7 @@ const PROFILE_GRACE = 30;
 const SAME_EDGE_MS = 250;
 const SITE_CHECK_INTERVAL = 2000;
 const AD_EVIDENCE_MAX_AGE = 6000;
+const QUALITY_RECHECK_MS = 5000;
 
 function chooseVariants(master, target) {
     const audio = variant => variant.attributes.CODECS?.split(',').find(codec => codec.trim().startsWith('mp4a'))?.trim();
@@ -50,7 +52,7 @@ function compareEdge(a, b) {
 }
 
 class MediaLane {
-    constructor(session, target, readText, reportAds, { keepBackupsWarm = false, getTargetLatency } = {}) {
+    constructor(session, target, readText, reportAds, { keepBackupsWarm = false, getTargetLatency, readPrefix } = {}) {
         this.target = target;
         this.session = session;
         this.readText = readText;
@@ -58,10 +60,13 @@ class MediaLane {
         this.keepBackupsWarm = keepBackupsWarm;
         this.getTargetLatency = getTargetLatency;
         this.window = new LiveWindow();
+        this.timeline = new Timeline(readPrefix, session.signal);
+        this.handoff = 0;
         this.feeds = new Map(['main', ...BACKUPS.filter(context => context !== session.primaryContext)]
             .map(context => [context, { context, attemptAt: -Infinity, adSeenAt: -Infinity, sample: null, pending: null }]));
         this.standbys = STANDBYS.map(context => this.feeds.get(context)).filter(Boolean);
         this.preferred = null;
+        this.nextQualityCheck = 0;
         this.lastAdvanceAt = -Infinity;
     }
 
@@ -70,7 +75,7 @@ class MediaLane {
     }
 
     refresh(feed, interval = 200) {
-        if (this.session.signal.aborted) return Promise.resolve(null);
+        if (this.session.signal.aborted || performance.now() < feed.retryAt) return Promise.resolve(null);
         if (feed.pending) return feed.pending;
         if (performance.now() - feed.attemptAt < interval) return Promise.resolve(feed.sample);
         feed.attemptAt = performance.now();
@@ -136,6 +141,7 @@ class MediaLane {
 
     usable(sample, now) {
         if (!sample?.edge || sample.playlist.ads || now - sample.at > SAMPLE_MAX_AGE) return false;
+        if (now < this.feeds.get(sample.context)?.retryAt) return false;
         const last = this.window.window.at(-1)?.segment;
         if (!last) return true;
         const sequence = sample.edge.liveSequence;
@@ -145,7 +151,7 @@ class MediaLane {
                 (sample.playlist.ended || now - this.lastAdvanceAt <= this.window.targetDuration * 2000);
         }
         return sequence > last.liveSequence && compareEdge(sample, { edge: last }) > 0 &&
-            (sample.context === 'main' || this.window.compatible(sample.playlist));
+            (sample.context === this.window.source || this.window.compatible(sample.playlist));
     }
 
     advances(sample) {
@@ -153,14 +159,60 @@ class MediaLane {
             (this.window.lastLive === null || sample.edge.liveSequence > this.window.lastLive);
     }
 
-    publish(sample) {
+    coolDown(context) {
+        const feed = this.feeds.get(context);
+        feed.retryAt = performance.now() + 15000;
+        feed.sample = null;
+        if (this.preferred === context) this.preferred = null;
+        this.window.forgetHints(context);
+        this.timeline.verified.clear();
+    }
+
+    async checkSwitches(sample) {
+        let previous = this.window.window.at(-1)?.segment;
+        let source = this.window.source;
+        let variant = this.lastVariant;
+        let checks = 0;
+        for (const segment of sample.playlist.segments) {
+            if (previous && segment.liveSequence <= previous.liveSequence) continue;
+            const context = segment.source ?? sample.context;
+            const uri = segment.variant ?? sample.variant.uri;
+            if (previous && (source !== context || variant !== uri)) {
+                if (++checks > 4 || !await this.timeline.compatible(previous, segment, [source, variant], [context, uri])) {
+                    return context;
+                }
+            }
+            previous = segment;
+            source = context;
+            variant = uri;
+        }
+        return null;
+    }
+
+    async publish(sample) {
         if (this.session.signal.aborted) return null;
+        // Try a different clean profile in this same reload on a clock mismatch.
+        for (let attempt = 0; sample && attempt < 2; attempt++) {
+            const rejected = await this.checkSwitches(sample);
+            if (this.session.signal.aborted) return null;
+            if (!rejected) break;
+            this.coolDown(rejected);
+            sample = attempt === 0 ? await this.findBackup() : null;
+        }
         if (!sample) return this.window.render(false);
         const before = this.window.lastLive;
+        const source = this.window.source;
         if (!this.window.accept(sample.playlist, sample.context)) return this.window.render(false);
         if (this.window.lastLive !== before) {
+            const variant = sample.playlist.segments.at(-1).variant ?? sample.variant.uri;
+            if (source !== sample.context || this.lastVariant !== variant) this.handoff++;
+            this.lastVariant = variant;
             this.lastAdvanceAt = performance.now();
-            if (sample.context !== 'main' && !sample.stitched) this.preferred = sample.context;
+            if (sample.context !== 'main' && !sample.stitched) {
+                this.preferred = sample.context;
+                if (fullQuality(sample.variant, this.target)) this.nextQualityCheck = 0;
+                else if (!this.nextQualityCheck) this.nextQualityCheck = this.lastAdvanceAt + QUALITY_RECHECK_MS;
+            } else this.nextQualityCheck = 0;
         }
         return this.window.render(true, this.getTargetLatency?.());
     }
@@ -174,6 +226,19 @@ class MediaLane {
             (freshest.edge.date >= 0 && sample.edge.date >= 0
                 ? edgeTimeDifference(freshest.edge, sample.edge) <= SAME_EDGE_MS
                 : freshest.edge.liveSequence === sample.edge.liveSequence)) ?? freshest;
+    }
+
+    qualityBackups() {
+        if (!this.nextQualityCheck) return [];
+        const profiles = [...this.feeds.values()].filter(feed => feed.context !== 'main' &&
+            feed.context !== this.preferred && getPublicProfile(feed.context)?.allowSource);
+        if (performance.now() >= this.nextQualityCheck) {
+            // Retry source renditions in the background, never hold a playable
+            // lower-resolution backup waiting for a quality upgrade.
+            this.nextQualityCheck = performance.now() + QUALITY_RECHECK_MS;
+            for (const feed of profiles) this.refresh(feed, 1000);
+        }
+        return profiles.map(feed => feed.sample).filter(sample => this.advances(sample) && fullQuality(sample.variant, this.target));
     }
 
     async raceProfiles(feeds, budget) {
@@ -202,7 +267,7 @@ class MediaLane {
             // An open backup can lag through another ad transition. Give the warm
             // standbys the same recovery window instead of waiting on it alone.
             const warm = await this.raceProfiles([...new Set([preferred, ...this.standbys])], HANDOFF_BUDGET);
-            if (warm) return warm;
+            if (warm) return this.preferredBackup([warm, ...this.qualityBackups()]);
         }
         const candidates = [...this.feeds.values()].filter(feed => feed.context !== 'main');
         const source = candidates.filter(feed => getPublicProfile(feed.context)?.allowSource);
@@ -224,14 +289,15 @@ class MediaLane {
         let template;
         // Retain verified live segments from mixed manifests and fill gaps by broadcast sequence.
         // The primary is visited first so its existing segments win when a backup overlaps.
-        for (const { sample } of this.feeds.values()) {
+        for (const { sample, retryAt } of this.feeds.values()) {
+            if (now < retryAt) continue;
             if (!sample?.segments?.length || sample.playlist.ended || now - sample.at > SAMPLE_MAX_AGE ||
                 !fullQuality(sample.variant, this.target)) continue;
             for (const segment of sample.segments) {
                 if (segments.has(segment.liveSequence) || (last && (segment.liveSequence <= last.sequence ||
                     !!segment.map !== !!last.segment.map || Math.round(segment.duration) > this.window.targetDuration))) continue;
                 template ??= sample;
-                segments.set(segment.liveSequence, { ...segment, source: sample.context });
+                segments.set(segment.liveSequence, { ...segment, source: sample.context, variant: sample.variant.uri });
             }
         }
         if (!segments.size) return null;
@@ -271,7 +337,7 @@ class MediaLane {
             performance.now() - this.lastAdvanceAt < tail.duration * 1000) return this.publish(primary);
 
         const next = () => advances(main.sample) ? main.sample :
-            this.preferredBackup(backups.map(feed => feed.sample).filter(advances));
+            this.preferredBackup([...backups.map(feed => feed.sample).filter(advances), ...this.qualityBackups()]);
         const ready = next();
         if (ready) return this.publish(ready);
 
@@ -301,13 +367,18 @@ class MediaLane {
             performance.now() - prepared.at <= STARTUP_SAMPLE_MAX_AGE) return this.publish(prepared);
         const canHandoff = sample => this.advances(sample) &&
             (sample.context === this.window.source || fullQuality(sample.variant, this.target));
-        const handoff = async () => {
-            if (canHandoff(warm.sample)) return warm.sample;
-            const sample = await warming;
-            return canHandoff(sample) ? sample : main;
-        };
-        // While the main request is pending, a verified warm feed can keep the existing player moving.
-        const primary = await Promise.race([main, wait(HANDOFF_BUDGET).then(handoff)]);
+        // If both the primary and standby hang, don't wait for their network
+        // timeouts before trying the other profiles. A late primary can still win.
+        let primary = await Promise.race([main, wait(HANDOFF_BUDGET)]);
+        if (primary === undefined) {
+            if (canHandoff(warm.sample)) return this.publish(warm.sample);
+            const backup = this.findBackup();
+            primary = await Promise.race([main, backup]);
+            if (!this.usable(primary, performance.now())) {
+                const candidate = await backup;
+                return this.publish(this.advances(mainFeed.sample) ? mainFeed.sample : candidate);
+            }
+        }
         const now = performance.now();
         if (this.usable(primary, now)) {
             const tail = this.window.window.at(-1)?.segment;
@@ -322,7 +393,8 @@ class MediaLane {
                 // A normal reload that lands just before publication can cost
                 // the rest of a one-segment buffer. Check once before sending
                 // the same edge back and making the player wait another cycle.
-                await wait(EDGE_RECHECK_DELAY);
+                const delay = Math.min(EDGE_RECHECK_DELAY, Math.max(0, segmentTime - age));
+                if (delay) await wait(delay);
                 if (canHandoff(warm.sample)) return this.publish(warm.sample);
                 const feed = this.feeds.get(primary.context);
                 const fresh = await Promise.race([this.refresh(feed, 0), wait(EDGE_RECHECK_TIMEOUT)]);

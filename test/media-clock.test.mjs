@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { tsTimestamp, mp4Init, mp4Timestamp } from '../src/media-clock.mjs';
+import { readPrefix, Timeline } from '../src/timeline.mjs';
+
+function box(type, ...parts) {
+  const body = Buffer.concat(parts);
+  const h = Buffer.alloc(8); h.writeUInt32BE(body.length + 8); h.write(type, 4);
+  return Buffer.concat([h, body]);
+}
+function fullBox(type, version, payload) { return box(type, Buffer.from([version, 0, 0, 0]), payload); }
+function trak(id, handler, scale) {
+  const tk = Buffer.alloc(16); tk.writeUInt32BE(id, 8);
+  const md = Buffer.alloc(16); md.writeUInt32BE(scale, 8);
+  const hd = Buffer.alloc(12); hd.write(handler, 4);
+  return box('trak', fullBox('tkhd', 0, tk), box('mdia', fullBox('mdhd', 0, md), fullBox('hdlr', 0, hd)));
+}
+function fragment(id, version, ticks) {
+  const tid = Buffer.alloc(4); tid.writeUInt32BE(id);
+  const tfhd = fullBox('tfhd', 0, tid);
+  const time = Buffer.alloc(version ? 8 : 4);
+  if (version) time.writeBigUInt64BE(BigInt(ticks)); else time.writeUInt32BE(ticks);
+  return box('moof', box('traf', tfhd, fullBox('tfdt', version, time)));
+}
+function encodePts(ticks) {
+  const v = BigInt(ticks), b = Buffer.alloc(14);
+  b.set([0,0,1,0xe0,0,0,0,0x80,5]);
+  b[9]=0x21 | (Number((v>>30n)&7n)<<1); b[10]=Number(v>>22n)&255;
+  b[11]=1 | (Number((v>>15n)&127n)<<1); b[12]=Number(v>>7n)&255;
+  b[13]=1 | (Number(v&127n)<<1); return b;
+}
+function tsPacket(payload, { adaptation = false } = {}) {
+  const b = Buffer.alloc(188, 0xff); b[0]=0x47; b[1]=0x40; b[2]=0x31;
+  if (adaptation) { b[3]=0x30; b[4]=3; b[5]=0; b[6]=0; b[7]=0; payload.copy(b, 8); }
+  else { b[3]=0x10; payload.copy(b, 4); }
+  return b;
+}
+
+test('TS PTS reads a PES after adaptation field and prefers video', () => {
+  const v = 90000n * 1234n, a = 90000n * 9n;
+  const audio = encodePts(a);
+  audio[3] = 0xc0;
+  assert.equal(tsTimestamp(Buffer.concat([tsPacket(audio), tsPacket(encodePts(v), { adaptation: true }),
+    tsPacket(encodePts(v + 90000n))])), 1234);
+});
+test('TS PTS falls back to audio and handles timestamps above 32 bits', () => {
+  const ticks = (1n << 32n) + 90000n;
+  const packet = tsPacket(Buffer.from(encodePts(ticks).map((x, i) => i === 3 ? 0xc0 : x)));
+  assert.equal(tsTimestamp(packet), Number(ticks & ((1n << 33n) - 1n)) / 90000);
+});
+test('MP4 init selects video track and fragment matches track id', () => {
+  const init = mp4Init(box('moov', trak(2, 'soun', 48000), trak(7, 'vide', 90000)));
+  assert.deepEqual(init, { trackId: 7, timescale: 90000 });
+  assert.equal(mp4Timestamp(Buffer.concat([fragment(2, 0, 48000), fragment(7, 0, 450000)]), init), 5);
+});
+test('MP4 init falls back to audio and tfdt v1 supports 64-bit ticks', () => {
+  const init = mp4Init(box('moov', trak(3, 'soun', 1000)));
+  assert.deepEqual(init, { trackId: 3, timescale: 1000 });
+  const ticks = (1n << 32n) + 2000n;
+  assert.equal(mp4Timestamp(fragment(3, 1, ticks), init), Number(ticks) / 1000);
+});
+test('malformed and truncated inputs safely return null', () => {
+  assert.equal(tsTimestamp(new Uint8Array([0x47, 0x40])), null);
+  assert.equal(mp4Init(Buffer.from([0,0,0,1,0x6d,0x6f,0x6f,0x76])), null);
+  assert.equal(mp4Timestamp(fragment(1, 1, 22).subarray(0, 18), { trackId: 1, timescale: 1 }), null);
+  assert.equal(mp4Timestamp(new Uint8Array(70000), null), null);
+});
+
+const a = { liveSequence: 10, duration: 2, epoch: 1, date: 10000, elapsed: 10, uri: 'a', map: null };
+const b = { ...a, liveSequence: 11, date: 12000, elapsed: 12, uri: 'b' };
+
+test('TS rollover is valid, but clock mismatches poison unavailable probes for the same profile', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  let ticks = 90000n;
+  const clock = new Timeline(async uri => {
+    if (ticks === null) throw new Error('no range response');
+    return tsPacket(encodePts(uri === 'a' ? (1n << 33n) - 90000n : ticks));
+  }, new AbortController().signal);
+  assert.equal(await clock.compatible(a, b, 'host', 'embed'), true);
+  ticks = 800000000n;
+  assert.equal(await clock.compatible(a, b, 'host', 'popout'), false);
+  now = 20001;
+  assert.equal(await clock.compatible(a, b, 'host', 'embed'), false);
+  ticks = null;
+  assert.equal(await clock.compatible(a, b, 'host', 'embed'), false);
+  assert.equal(await clock.compatible(a, b, 'host', 'site'), true);
+  assert.equal(await clock.compatible(a, { ...b, epoch: 2 }, 'host', 'site'), false);
+  assert.equal(await clock.compatible(a, { ...b, elapsed: 9400 }, 'host', 'site'), false);
+});
+
+test('fMP4 verification expires, follows map changes and evicts bad initialization data', async t => {
+  let now = 0, calls = 0, initReads = 0, mismatch = false;
+  t.mock.method(performance, 'now', () => now);
+  const clock = new Timeline(async uri => {
+    calls++;
+    if (uri.startsWith('init')) {
+      initReads++;
+      return box('moov', trak(1, 'vide', 1000));
+    }
+    return fragment(1, 1, uri === 'a' ? 1000 : mismatch ? 9999999 : 3000);
+  }, new AbortController().signal);
+  const check = map => clock.compatible({ ...a, map: 'initA' }, { ...b, map }, 'host', 'embed');
+  assert.equal(await check('initB'), true);
+  assert.equal(await check('initB'), true);
+  assert.equal(calls, 4);
+  now = 21000;
+  assert.equal(await check('initB'), true);
+  assert.equal(calls, 6);
+  now = 61000;
+  assert.equal(await check('initB'), true);
+  assert.equal(initReads, 4);
+  mismatch = true;
+  assert.equal(await check('initC'), false);
+  assert.equal(clock.inits.has('initC'), false);
+  assert.equal(clock.inits.has('initA'), false);
+  mismatch = false;
+  for (let i = 0; i < 80; i++) assert.equal(await check('init' + i), true);
+  assert.equal(clock.inits.size, 64);
+  assert.equal(clock.verified.size, 64);
+});
+
+test('clock probes stay on Twitch and stop at 64 KiB even if the CDN ignores Range', async t => {
+  let cancelled = false;
+  t.mock.method(globalThis, 'fetch', async (uri, options) => {
+    assert.equal(new URL(uri).hostname, 'media.ttvnw.net');
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.headers.Range, 'bytes=0-65535');
+    return new Response(new ReadableStream({
+      pull(controller) { controller.enqueue(new Uint8Array(90000)); },
+      cancel() { cancelled = true; },
+    }));
+  });
+  await assert.rejects(readPrefix('https://example.org/video'), /Unsupported media host/);
+  assert.equal((await readPrefix('https://media.ttvnw.net/video')).length, 65536);
+  assert.equal(cancelled, true);
+});

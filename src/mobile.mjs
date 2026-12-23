@@ -3,7 +3,8 @@ import { MediaLane, PlaybackSession } from './core.mjs';
 import { createMobileNotice } from './mobile-notice.mjs';
 import { loadPublicMaster, selectQuality } from './twitch-master.mjs';
 import { createPlaylistTransport } from './twitch-web.mjs';
-import { watchPlayerLatency } from './ui.mjs';
+import { monitorHandoff, watchPlayerLatency } from './ui.mjs';
+import { readPrefix as twitchPrefix } from './timeline.mjs';
 
 const MAX_SESSIONS = 48;
 
@@ -23,12 +24,12 @@ function withAbort(promise, signal) {
     });
 }
 
-function createMobileResolver({ loadMaster, readText, notice, getTargetLatency }) {
+function createMobileResolver({ loadMaster, readText, notice, getTargetLatency, readPrefix }) {
     return function register(api) {
         if (!api.playback) return;
         const sessions = new Set();
         let active;
-        api.playback.registerResolver(request => {
+        const unregister = api.playback.registerResolver(request => {
             const channel = typeof request?.channel === 'string' ? request.channel.toLowerCase() : '';
             if (!/^[a-z0-9_]{1,25}$/.test(channel)) return null;
             if (sessions.size >= MAX_SESSIONS) {
@@ -38,6 +39,7 @@ function createMobileResolver({ loadMaster, readText, notice, getTargetLatency }
             const controller = new AbortController();
             const lookup = (context, codecs) => loadMaster(channel, context, controller.signal, codecs);
             let initialized;
+            const stalled = monitorHandoff();
             let announced = false;
             const initialize = async () => {
                 const starting = new Map(['site', 'embed'].map(context => [context, lookup(context)]));
@@ -58,7 +60,7 @@ function createMobileResolver({ loadMaster, readText, notice, getTargetLatency }
                 const reportAds = blocking => {
                     if (active === state && !controller.signal.aborted) notice?.setStatus?.(state, blocking);
                 };
-                return new MediaLane(session, target, readText, reportAds, { keepBackupsWarm: true, getTargetLatency });
+                return new MediaLane(session, target, readText, reportAds, { keepBackupsWarm: true, getTargetLatency, readPrefix });
             };
             const state = {
                 close() {
@@ -78,6 +80,10 @@ function createMobileResolver({ loadMaster, readText, notice, getTargetLatency }
                         const previousEdge = lane.window.lastLive;
                         const playlist = await lane.playlist(true);
                         if (active !== state || signal?.aborted) return playlist;
+                        const backup = lane.window.source !== 'main' && lane.window.source;
+                        if (stalled(globalThis.document?.querySelector('video.sn-turn-video'), playlist && backup && lane.handoff)) {
+                            lane.coolDown(backup);
+                        }
                         const blocking = lane.hasRecentAds();
                         if (playlist || blocking) notice?.setStatus?.(state, blocking);
                         if (!blocking) {
@@ -98,6 +104,7 @@ function createMobileResolver({ loadMaster, readText, notice, getTargetLatency }
             return state;
         });
         return () => {
+            unregister?.();
             for (const session of sessions) session.close();
         };
     };
@@ -111,7 +118,7 @@ function activate(api) {
     const latency = watchPlayerLatency(api, target => { targetLatency = target; });
     const closePlayback = createMobileResolver({
         loadMaster: (channel, context, signal, codecs) => loadPublicMaster(channel, context, signal, readText, codecs),
-        readText,
+        readText, readPrefix: twitchPrefix,
         notice,
         getTargetLatency: () => targetLatency,
     })(api);

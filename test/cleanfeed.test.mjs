@@ -13,7 +13,7 @@ import { readMaster } from '../src/twitch.mjs';
 import { createMobileResolver, selectQuality } from '../src/mobile.mjs';
 import { loadPublicMaster } from '../src/twitch-master.mjs';
 import { twitchText as browserTwitchText } from '../src/twitch-web.mjs';
-import { watchPlayerLatency } from '../src/ui.mjs';
+import { monitorHandoff, watchPlayerLatency } from '../src/ui.mjs';
 import { readStartupTarget } from '../src/startup.mjs';
 
 const CDN = 'https://example.ttvnw.net';
@@ -51,8 +51,127 @@ async function relay(t, feeds, onAdStatus, onPlaybackStatus, options) {
         const url = result.master.split('\n').find(line => line.startsWith('http'));
         return { result, url, load: async () => (await fetch(url)).text() };
     }
-    return { ...(await resolve()), resolve, end: server.end };
+    return { ...(await resolve()), resolve, end: server.end, stalled: server.stalled };
 }
+
+test('all packaged contributions use identifiers accepted by StreamNook', async () => {
+    const manifest = await readFile(new URL('../plugin.toml', import.meta.url), 'utf8');
+    const contributes = manifest.split('[contributes]')[1];
+    for (const name of ['actions', 'provides', 'status']) {
+        const line = contributes.split('\n').find(line => line.startsWith(name + ' = '));
+        const ids = JSON.parse(line.split(' = ')[1]);
+        for (const id of ids) assert.match(id, /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/);
+        if (name === 'actions') {
+            assert.ok(ids.includes('cleanfeed.set-target-latency'));
+            assert.ok(ids.includes('cleanfeed.stalled'));
+        }
+    }
+});
+
+test('when two requests hang, another profile can advance the Windows player', { timeout: 3000 }, async t => {
+    const slow = Promise.withResolvers();
+    t.after(() => slow.resolve(AD));
+    const { load } = await relay(t, { main: slow.promise, embed: slow.promise, popout: media(100, 102) });
+    const result = await Promise.race([load(), delay(1000, null, { ref: false })]);
+    assert.match(result, /live\/102\.ts/);
+});
+
+test('a matching playlist clock cannot hide an incompatible binary clock, including on return to main', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = { main: media(100, 102), embed: AD };
+    const probes = [];
+    const { load } = await relay(t, feeds, undefined, undefined, {
+        readPrefix: async uri => {
+            probes.push(uri);
+            const [, path, sequence] = new URL(uri).pathname.match(/^\/(\w+)\/(\d+)\.ts/);
+            const pts = (Number(sequence) * 2 + (path === 'bad' ? 9392 : 0)) * 90000;
+            const packet = Buffer.alloc(188);
+            packet.set([0x47, 0x40, 1, 0x10, 0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21,
+                pts >>> 22, (pts >>> 14 & 254) | 1, pts >>> 7, (pts << 1 & 254) | 1]);
+            return packet;
+        },
+    });
+    const elapsed = (path, last) => media(101, last, { path }).replace('#EXTM3U', '#EXTM3U\n#EXT-X-TWITCH-ELAPSED-SECS:202');
+    feeds.main = media(100, 102).replace('#EXTM3U', '#EXTM3U\n#EXT-X-TWITCH-ELAPSED-SECS:200');
+    now = 500;
+    await load();
+    assert.equal(probes.length, 0, 'ordinary startup does not probe media');
+    feeds.main = AD;
+    feeds.embed = elapsed('bad', 105);
+    feeds.popout = elapsed('good', 104);
+    now += 1500;
+    const switched = await load();
+    assert.match(switched, /good\/104\.ts/);
+    assert.doesNotMatch(switched, /bad\/|adsquared/);
+    assert.ok(probes.some(uri => uri.includes('bad/103.ts')));
+    feeds.main = elapsed('bad', 106);
+    feeds.popout = elapsed('good', 105);
+    now += 1500;
+    const back = await load();
+    assert.doesNotMatch(back, /bad\/|adsquared/);
+    assert.match(back, /good\/105\.ts/);
+});
+
+test('decoder stalls rotate only the current backup and respect pauses and decoded frames', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const old = globalThis.document;
+    globalThis.document = { hidden: false };
+    t.after(() => { if (old) globalThis.document = old; else delete globalThis.document; });
+    const video = { currentSrc: 'blob:test', currentTime: 1, played: { length: 1 }, webkitDecodedFrameCount: 1 };
+    const stalled = monitorHandoff();
+    const feeds = { main: AD, embed: media(100, 102, { path: 'stuck' }) };
+    const updates = [];
+    const server = await relay(t, feeds, undefined, update => updates.push(update));
+    await server.load();
+    const id = updates.at(-1).handoff;
+    assert.ok(id);
+    assert.equal(stalled(video, id), false);
+    now += 2000;
+    assert.equal(stalled(video, id), false);
+    now += 2000;
+    video.webkitDecodedFrameCount++;
+    assert.equal(stalled(video, id), false);
+    video.paused = true;
+    now += 4000;
+    assert.equal(stalled(video, id), false);
+    video.paused = false;
+    assert.equal(stalled(video, id), false);
+    now += 2000;
+    assert.equal(stalled(video, id), false);
+    now += 2000;
+    assert.equal(stalled(video, id), true);
+    server.stalled({ handoff: id });
+    feeds.embed = media(101, 106, { path: 'stuck' });
+    feeds.popout = media(101, 105, { path: 'moving' });
+    assert.match(await server.load(), /moving\/105\.ts/);
+    server.stalled({ handoff: id });
+    now += 2000;
+    feeds.popout = media(104, 107, { path: 'moving' });
+    assert.match(await server.load(), /moving\/107\.ts/);
+});
+
+test('settings events coalesce while a previous read is in flight and stop on disposal', async t => {
+    const previousWindow = globalThis.window;
+    t.after(() => { if (previousWindow) globalThis.window = previousWindow; else delete globalThis.window; });
+    const first = Promise.withResolvers();
+    let reads = 0;
+    const targets = [];
+    const settings = seconds => ({ cleanfeed_initial_latency_applied: true, video_player: { ll_target_latency: seconds } });
+    globalThis.window = { __TAURI_INTERNALS__: { invoke: async () => ++reads === 1 ? first.promise : settings(2) } };
+    const watch = watchPlayerLatency({ events: { async listen() {} } }, target => targets.push(target));
+    await delay(0);
+    const refresh = watch.refresh();
+    for (let i = 0; i < 1000; i++) assert.equal(watch.refresh(), refresh);
+    first.resolve(settings(1));
+    await refresh;
+    assert.equal(reads, 2);
+    assert.deepEqual(targets, [2]);
+    watch.dispose();
+    await watch.refresh();
+    assert.equal(reads, 2);
+});
 
 test('browser Twitch fetch omits credentials and follows opaque cross-origin redirects', async () => {
     const originalFetch = globalThis.fetch;
@@ -319,7 +438,7 @@ test('a tight solo target starts with enough published video to clear StreamNook
 
     feeds.main = media(102, 104);
     now = 500;
-    assert.match(await load(), /^#EXT-X-START:TIME-OFFSET=-5\.5,PRECISE=NO$/m, 'a two-second segment stays in reserve at the two-second target');
+    assert.match(await load(), /^#EXT-X-START:TIME-OFFSET=-3\.5,PRECISE=NO$/m, 'a two-second target needs no additional segment');
     target = 5;
     assert.doesNotMatch(await load(), /#EXT-X-START:/, 'a wider target already fetches enough and stays in control');
     target = 1;
@@ -384,6 +503,26 @@ test('selects the freshest clean backup at the same quality and keeps a real bou
     assert.match(result, /fresh\/106\.ts/);
     assert.match(result, /#EXT-X-DISCONTINUITY\n/);
     assert.doesNotMatch(result, /behind\/|adsquared/);
+});
+
+test('a low-resolution backup gives way to recovered source quality without a new player', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const low = edge => media(edge - 2, edge, { path: 'low' });
+    const feeds = { main: AD, embed: low(102), 'site-ps4': AD };
+    const { load } = await relay(t, feeds, undefined, undefined, {
+        loadMaster: async (_channel, context) => context in feeds
+            ? readMaster(context === 'embed' ? master(context).replace('1920x1080', '320x180') : master(context)) : null,
+    });
+    assert.match(await load(), /low\/102\.ts/);
+    now = 5100;
+    feeds.embed = low(104);
+    feeds['site-ps4'] = media(102, 105, { path: 'source' });
+    assert.match(await load(), /low\/104\.ts/);
+    await delay(0);
+    now += 500;
+    feeds.embed = low(105);
+    assert.match(await load(), /source\/105\.ts/);
 });
 
 test('the profile waterfall tries another rendition on the limited TV backup after Source profiles fail', async t => {
@@ -689,7 +828,7 @@ test('StreamNook 8.11 shows the lifecycle panel and brands its shield card only 
                 if (command === 'plugins_list') return [{ id: pluginId, status: { state: runtime } }];
                 if (command === 'load_settings') return { cleanfeed_initial_latency_applied: true, video_player: { ll_target_latency: 2 } };
                 if (command === 'plugins_invoke_action') {
-                    assert.equal(args.action, 'cleanfeed.set_target_latency');
+                    assert.equal(args.action, 'cleanfeed.set-target-latency');
                     assert.equal(args.args.seconds, 2);
                     return;
                 }
@@ -847,9 +986,9 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
     const init = message('initialize', 1, { protocol_version: 1, plugin_id: 'community.mrcool-888.cleanfeed' });
     child.stdin.write(init.subarray(0, 10));
     child.stdin.end(Buffer.concat([init.subarray(10), message('initialized'), message('ping', 2),
-        message('invoke_action', 3, { action: 'cleanfeed.set_target_latency', args: { seconds: 1 } }),
+        message('invoke_action', 3, { action: 'cleanfeed.set-target-latency', args: { seconds: 1 } }),
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.0.7', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.0', hooks: [] }, {}, null, null]);
 });

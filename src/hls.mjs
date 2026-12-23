@@ -76,6 +76,7 @@ function parse(text, base, knownLive = false) {
         targetDuration: 2, version: 3, mediaSequence: null, supported: text.startsWith('#EXTM3U') };
     if (text.length > 512 * 1024) { out.supported = false; return out; }
     let seq = null, date = -1, duration = 0, map = null, variant = null, variantTag = null;
+    let epoch = 0, elapsed = null;
     let discontinuity = false, cueOut = false, adSegment = false, labeledLive = false, prefetchDiscontinuity = false;
     let stitchedBreak = false, sawBlockedSegment = false;
     const value = line => line.slice(line.indexOf(':') + 1);
@@ -90,8 +91,15 @@ function parse(text, base, knownLive = false) {
             else if (line.startsWith('#EXT-X-VERSION:')) out.version = Number(value(line));
             else if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) out.mediaSequence = sequence(value(line));
             else if (line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) seq = sequence(value(line));
+            else if (line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) epoch = sequence(value(line));
+            else if (line.startsWith('#EXT-X-TWITCH-ELAPSED-SECS:')) {
+                const seconds = Number(value(line));
+                elapsed = Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+            }
             else if (line === '#EXT-X-DISCONTINUITY') {
                 if (sawBlockedSegment) stitchedBreak = false;
+                epoch++;
+                elapsed = null;
                 seq = null; date = -1; discontinuity = true;
             }
             else if (line.startsWith('#EXT-X-CUE-OUT')) { cueOut = true; out.ads = true; }
@@ -150,7 +158,8 @@ function parse(text, base, knownLive = false) {
                     // Inside a mixed feed, require independent live labels and a broadcast sequence.
                     const verifiedLive = !blocked && !stitchedBreak && labeledLive && seq !== null;
                     out.segments.push({ liveSequence: blocked ? null : seq, uri, duration, map, date,
-                        discontinuity, labeledLive, verifiedLive });
+                        discontinuity, epoch, elapsed, labeledLive, verifiedLive });
+                    if (elapsed !== null) elapsed = blocked ? null : elapsed + duration;
                     if (seq !== null) seq++;
                     // A programme date also anchors following contiguous live segments.
                     date = date >= 0 && !blocked && seq !== null ? date + Math.round(duration * 1000) : -1;
@@ -299,10 +308,9 @@ class LiveWindow {
         if (withHints && !this.ended && Number.isFinite(targetLatency) && targetLatency > 0 &&
             targetLatency < STARTUP_BUFFER) {
             const lastDuration = this.window.at(-1).segment.duration;
-            // At a target near one segment, leave the newest complete segment in
-            // reserve when the player reaches its startup seek. Otherwise it
-            // can use its entire first second before Twitch publishes more.
-            const withReserve = isOneSegmentTarget(targetLatency, lastDuration) ? STARTUP_BUFFER + lastDuration : STARTUP_BUFFER;
+            // Only sub-segment targets need another whole segment for cold starts.
+            const withReserve = targetLatency < lastDuration - SEGMENT_DURATION_MARGIN
+                ? STARTUP_BUFFER + lastDuration : STARTUP_BUFFER;
             let depth = 0;
             for (let i = this.window.length - 1; i >= 0; i--) {
                 const item = this.window[i];

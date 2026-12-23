@@ -11,8 +11,6 @@ const STARTUP_SETTLE_MS = 600;
 const STARTUP_WINDOW_MS = 7000;
 const MIN_STARTUP_JUMP_SECS = 0.75;
 const MIN_FORWARD_BUFFER_SECS = 2;
-const UNPUBLISHED_FORWARD_BUFFER_SECS = 3;
-const PUBLISHED_REFILL_SECS = 1;
 const FIRST_PLAY_BUFFER_SECS = 3.5;
 const INITIAL_SEEK_TOLERANCE_SECS = 0.25;
 const LEGACY_TITLE = 'Ad-free via plugin';
@@ -39,11 +37,24 @@ export function watchPlayerLatency(api, onTarget) {
     if (!host?.invoke) return { refresh() {}, dispose() {} };
 
     let disposed = false;
-    let revision = 0;
+    let pending;
+    let queued = false;
     let unlisten;
-    async function refresh() {
-        const request = ++revision;
-        const current = () => !disposed && request === revision;
+    function refresh() {
+        if (disposed) return;
+        queued = true;
+        pending ??= Promise.resolve().then(async () => {
+            try {
+                while (queued && !disposed) {
+                    queued = false;
+                    await reconcile();
+                }
+            } finally { pending = undefined; }
+        });
+        return pending;
+    }
+    async function reconcile() {
+        const current = () => !disposed && !queued;
         async function readOrInitialize() {
             if (!current()) return;
             const settings = await host.invoke('load_settings');
@@ -67,7 +78,8 @@ export function watchPlayerLatency(api, onTarget) {
         }
         try {
             const locks = globalThis.navigator?.locks;
-            const result = locks ? await locks.request(INITIAL_TARGET_KEY, readOrInitialize) : await readOrInitialize();
+            const result = typeof locks?.request === 'function'
+                ? await locks.request(INITIAL_TARGET_KEY, readOrInitialize) : await readOrInitialize();
             if (current() && result) await onTarget(result.target, result.startsAtLive, result.diagnostics);
         } catch {
             if (current()) api.log?.warn?.('Could not synchronize the player latency target.');
@@ -193,7 +205,7 @@ export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
         if (!id || video !== document.querySelector(playerSelector)) return;
         let source = sources.get(video);
         if (source?.id !== id) {
-            source = { id, started: false, manual: false, reserveEnd: null, pendingSeek: null };
+            source = { id, started: false, manual: false, reserveEnd: null, pendingSeek: null, pendingCatchup: false };
             sources.set(video, source);
         }
         return source;
@@ -217,9 +229,21 @@ export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
         const position = Math.max(buffer.start(last) + 0.05, end - FIRST_PLAY_BUFFER_SECS);
         if (video.currentTime - position < MIN_STARTUP_JUMP_SECS) return;
 
-        source.reserveEnd = end;
         source.pendingSeek = position;
-        video.currentTime = position;
+        source.seekAt = performance.now();
+        try { video.currentTime = position; }
+        catch {
+            source.pendingSeek = null;
+            source.manual = true;
+            log('Could not preserve the first playback buffer');
+            return;
+        }
+        if (!video.seeking && Math.abs(video.currentTime - position) > INITIAL_SEEK_TOLERANCE_SECS) {
+            source.pendingSeek = null;
+            source.manual = true;
+            return;
+        }
+        source.reserveEnd = end;
         log(`Kept ${(end - position).toFixed(2)}s of video buffered for first playback`);
     }
 
@@ -253,7 +277,13 @@ export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
             startup = null;
             return;
         }
-        if (readyAt === null || now - readyAt < STARTUP_SETTLE_MS || video.seeking || !isServing() ||
+        if (source.pendingSeek !== null && now - source.seekAt >= 2500) {
+            if (source.pendingCatchup) startup = null;
+            source.pendingCatchup = false;
+            source.pendingSeek = null;
+            return;
+        }
+        if (source.pendingSeek !== null || readyAt === null || now - readyAt < STARTUP_SETTLE_MS || video.seeking || !isServing() ||
             !isLive(video) || video.readyState < 3) return;
         const target = getTarget();
         if (!Number.isFinite(target) || target <= 0) return;
@@ -264,22 +294,40 @@ export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
         const end = buffer.end(last);
         // Keep the initial headroom until playback has received another append.
         if (source.reserveEnd !== null && end - source.reserveEnd < MIN_STARTUP_JUMP_SECS) return;
-        const seekable = video.seekable;
-        // The live seekable range can include a published segment the player
-        // hasn't downloaded yet. Leave more buffer until it can refill.
-        const publishedEnd = seekable?.length ? seekable.end(seekable.length - 1) : end;
-        const reserve = publishedEnd - end >= PUBLISHED_REFILL_SECS ? MIN_FORWARD_BUFFER_SECS : UNPUBLISHED_FORWARD_BUFFER_SECS;
-        const position = end - Math.max(target, reserve);
+        // Once the first refill has landed, use the actual downloaded edge.
+        // StreamNook can report the same end for seekable and buffered indefinitely.
+        const position = end - Math.max(target, MIN_FORWARD_BUFFER_SECS);
         if (Number.isFinite(position) && position >= video.currentTime + MIN_STARTUP_JUMP_SECS) {
-            startup = null;
             const advance = position - video.currentTime;
-            video.currentTime = position;
+            source.pendingSeek = position;
+            source.pendingCatchup = true;
+            source.seekAt = now;
+            try { video.currentTime = position; }
+            catch {
+                source.pendingSeek = null;
+                source.pendingCatchup = false;
+                startup = null;
+                return;
+            }
+            if (!video.seeking && Math.abs(video.currentTime - position) > INITIAL_SEEK_TOLERANCE_SECS) {
+                source.pendingSeek = null;
+                source.pendingCatchup = false;
+                startup = null;
+                return;
+            }
             log(`Caught up ${advance.toFixed(2)}s after playback settled, with ${(end - position).toFixed(2)}s buffered ahead`);
         }
     }
 
     function cancel({ target }) {
         if (startup?.video === target) startup = null;
+        const source = sources.get(target);
+        if (source) {
+            if (source.started) source.manual = true;
+            source.waitingAt = undefined;
+            source.pendingSeek = null;
+            source.pendingCatchup = false;
+        }
     }
     function tick({ target }) {
         if (startup?.video === target) catchUp();
@@ -301,15 +349,27 @@ export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
     const listeners = {
         play: ({ target }) => preserveInitialBuffer(target),
         playing: ({ target }) => {
-            if (startup?.video === target && startup.source.id === target.currentSrc && startup.readyAt === null) {
-                startup.readyAt = performance.now();
+            const source = sourceFor(target);
+            const now = performance.now();
+            if (source && !source.manual && now - source.waitingAt >= 1000 && isServing() && !target.paused) {
+                // A real rebuffer can leave multiple downloaded segments behind
+                // live. Allow one correction after playback has settled again.
+                startup = { video: target, source, startedAt: now, readyAt: now };
+            } else if (startup?.video === target && startup.source.id === target.currentSrc && startup.readyAt === null) {
+                startup.readyAt = now;
             } else {
                 arm(target, true);
             }
+            if (source) source.waitingAt = undefined;
             tick({ target });
         },
         waiting: ({ target }) => {
             if (startup?.video === target) startup.readyAt = null;
+            const source = sources.get(target);
+            if (source?.started && source.id === target.currentSrc && !source.manual && !target.paused &&
+                !target.seeking && source.pendingSeek === null && isServing() && isLive(target)) {
+                source.waitingAt ??= performance.now();
+            }
         },
         timeupdate: tick,
         progress: tick,
@@ -317,7 +377,14 @@ export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
         seeking: onSeek,
         seeked: ({ target }) => {
             const source = sources.get(target);
-            if (source) source.pendingSeek = null;
+            if (source && source.pendingSeek !== null) {
+                source.pendingSeek = null;
+                if (startup?.video === target && startup.source === source) {
+                    if (target.readyState < 3) startup.readyAt = null;
+                    else if (source.pendingCatchup) startup = null;
+                }
+                source.pendingCatchup = false;
+            }
         },
         pointerdown: onUserInput,
         keydown: onUserInput,
@@ -337,6 +404,31 @@ export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
     };
 }
 
+// Sample only actual backup deliveries. Never infer a stalled decoder from
+// a playlist's media sequence or from a timer running while playback is paused.
+export function monitorHandoff() {
+    let last;
+    return (video, handoff) => {
+        if (!handoff || !video?.currentSrc || video.paused || video.ended || video.seeking ||
+            !video.played?.length || !Number.isFinite(video.currentTime) || document.hidden) {
+            last = undefined;
+            return false;
+        }
+        const now = performance.now();
+        const time = video.currentTime;
+        const frames = video.getVideoPlaybackQuality?.()?.totalVideoFrames ?? video.webkitDecodedFrameCount;
+        if (!last || last.handoff !== handoff || last.src !== video.currentSrc ||
+            last.time !== time || last.frames !== frames || now - last.at > STATUS_TIMEOUT_MS) {
+            last = { handoff, src: video.currentSrc, time, frames, since: now, at: now, repeats: 0 };
+            return false;
+        }
+        last.at = now;
+        if (++last.repeats < 2 || now - last.since < 3500) return false;
+        last = undefined;
+        return true;
+    };
+}
+
 export function activate(api) {
     const { createElement: h, useEffect, useSyncExternalStore } = api.libs.react;
     const { SettingsRow, Toggle } = api.components;
@@ -344,11 +436,13 @@ export function activate(api) {
     let state = { enabled: readPreference(), adSession: null, serving: false, runtime: 'starting', provider: null };
     let adExpiration, playbackExpiration;
     let disposed = false;
+    const eventDisposers = new Set();
     let refreshId = 0;
     let startupTarget = null;
     let startupDiagnostics = false;
     const isServing = () => state.serving && state.provider === api.pluginId && state.runtime === 'on';
     const notice = mountResolutionNotice(isServing);
+    const stalled = monitorHandoff();
     const startup = mountStartupCatchup(isServing, () => startupTarget, message => {
         if (startupDiagnostics) {
             void window.__TAURI_INTERNALS__.invoke('log_frontend_diag', { message: '[CleanFeed] ' + message }).catch(() => {});
@@ -360,7 +454,7 @@ export function activate(api) {
         startup.refresh();
         if (state.runtime !== 'on') return;
         return window.__TAURI_INTERNALS__.invoke('plugins_invoke_action', {
-            action: 'cleanfeed.set_target_latency', args: { seconds: target },
+            action: 'cleanfeed.set-target-latency', args: { seconds: target },
         });
     });
 
@@ -416,7 +510,10 @@ export function activate(api) {
             if (!disposed) handler(payload);
         }).then(unlisten => {
             if (disposed) unlisten?.();
-            else onReady?.();
+            else {
+                if (unlisten) eventDisposers.add(unlisten);
+                onReady?.();
+            }
         }).catch(error => api.log.warn('Could not subscribe to ' + event, error));
     }
     listen('plugin://state-changed', refreshRuntime, refreshRuntime);
@@ -426,6 +523,12 @@ export function activate(api) {
             window.clearTimeout(playbackExpiration);
             const serving = payload.value?.serving === true;
             update({ serving });
+            const handoff = payload.value?.handoff;
+            if (stalled(isServing() && document.querySelector(PLAYER_CONTAINER + ' video'), handoff)) {
+                void window.__TAURI_INTERNALS__.invoke('plugins_invoke_action', {
+                    action: 'cleanfeed.stalled', args: { handoff },
+                }).catch(() => {});
+            }
             if (serving) playbackExpiration = window.setTimeout(() => update({ serving: false }), STATUS_TIMEOUT_MS);
             return;
         }
@@ -473,6 +576,8 @@ export function activate(api) {
 
     return () => {
         disposed = true;
+        for (const unlisten of eventDisposers) unlisten?.();
+        eventDisposers.clear();
         startup.dispose();
         latency.dispose();
         notice.dispose();

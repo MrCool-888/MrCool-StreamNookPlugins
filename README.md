@@ -28,15 +28,15 @@ Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook. 
 
 CleanFeed sets StreamNook’s **Target latency** to **1.0 s** the first time it initializes this setting. Later changes in **Settings → Player → Latency & Buffering** are kept. On Windows, CleanFeed reads the saved target and starts fetching the selected playlist while the player opens. With a tight target, it uses already-published video to fill the startup buffer.
 
-CleanFeed keeps an extra published segment ready at startup when the target is about one segment and enough clean video is available. During Windows playback, it can check again when a playlist reload arrives just before the next segment is published.
+CleanFeed 2.1.0 fixes the Windows installer error for the latency action. With two-second segments and a two-second target, it requests 3.5 seconds of startup video instead of 5.5. It reserves an extra segment only for targets shorter than a segment. On Windows it can recheck a playlist just before the next segment is due.
 
-On Windows, CleanFeed 2.0.7 leaves more video buffered when starting a live stream with a tight target. After another segment loads and playback settles, it can catch up once toward the chosen target. Manual pauses and seeks take priority.
+After the first refill or a buffering stall, Windows can catch up toward the saved target once playback settles. It leaves at least two seconds of downloaded video and respects manual pauses and seeks. The live delay also depends on Twitch’s publishing schedule and network conditions.
 
-If you already installed CleanFeed from this source, choose **Update** on its **Installed** entry to move to 2.0.7. Reopen any Twitch stream that was already playing.
+For Marketplace upgrades, choose **Update** on the **Installed** entry when the new version is available. Reopen any Twitch stream that was already playing.
 
 ### Install from a ZIP on Windows
 
-Use StreamNook 8.10.0 or later on Windows x64. The ZIP includes the runtime. [Download Twitch CleanFeed 2.0.7](https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/tag/v2.0.7)
+Use StreamNook 8.10.0 or later on Windows x64. The ZIP includes the runtime. [CleanFeed releases](https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases)
 
 1. In StreamNook, go to **Settings → Plugins → Sources → Develop** and choose **Register a plugin folder**.
 2. Select the folder containing `plugin.toml`. If you downloaded a ZIP, extract it first.
@@ -64,6 +64,8 @@ Both indicators are on by default. To change them, open **You → Plugins → In
 The shared engine reuses a working backup and checks Source-capable Twitch profiles before profiles with limited quality. The profiles include PlayStation, Android, TV, web, and picture-in-picture. It can try a second compatible rendition from the same profile. When every profile carries ads, it can combine verified live segments from mixed playlists or wait for clean video. Backup requests go directly to Twitch and use anonymous playback tokens. The plugin needs no proxy configuration or access to your Twitch login credentials.
 
 The engine keeps backup video within the selected codec and container so the player can continue decoding. For HEVC or AV1 playback it checks compatible web profiles first. Available quality depends on the clean renditions Twitch supplies.
+
+CleanFeed also checks the media clock when switching profiles, following the recovery changes in [PlugPlayStudio Twitch Adblock v2.1.1](https://github.com/PlugPlayStudio/twitch-adblock/releases/tag/v2.1.1). It can request the first 64 KiB of a segment or initialization file directly from Twitch. If the clocks disagree or repeated backup deliveries leave the player stuck, it temporarily skips that profile and looks for another clean feed.
 
 On Windows, CleanFeed uses StreamNook’s `playback.resolve` hook and gives each rendition a local playlist URL. On Android, StreamNook supplies the player’s playlists through its plugin API. The player downloads video directly from Twitch on both platforms. Starting with Android Plugin Preview 1.0.15, the player moves back toward your chosen live delay after a stall when new segments arrive. [StreamNook playback hooks](https://docs.streamnook.app/api-hooks)
 

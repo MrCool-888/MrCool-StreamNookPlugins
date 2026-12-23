@@ -5,6 +5,7 @@ import { PlaybackSession, MediaLane } from './core.mjs';
 import { readMaster, publicMaster, twitchText } from './twitch.mjs';
 import { selectQuality } from './twitch-master.mjs';
 import { readPrefix as twitchPrefix } from './timeline.mjs';
+import { PartWindow, openMedia } from './parts.mjs';
 
 const MAX_SESSIONS = 48;
 
@@ -12,11 +13,13 @@ async function startPlaybackServer({
     loadMaster = publicMaster,
     readText = twitchText,
     readPrefix = readText === twitchText ? twitchPrefix : undefined,
+    readMedia = readText === twitchText ? openMedia : undefined,
     getTargetLatency,
     onAdStatus = () => {},
     onPlaybackStatus = () => {},
 } = {}) {
     const sessions = new Map();
+    const cache = new Map();
     const shutdown = new AbortController();
     let currentSolo = 0;
     let nextSolo = 0;
@@ -25,6 +28,7 @@ async function startPlaybackServer({
     let servingSolo = null;
     let lastHandoff;
     let lastEarlyDuration = 0;
+    let lastSplit = false;
     let lastPlaybackAt = -Infinity;
 
     function reportAds(blocking) {
@@ -45,16 +49,20 @@ async function startPlaybackServer({
         const now = performance.now();
         const session = sessions.get(sid);
         const handoff = handoffId(session);
-        const earlyDuration = session?.lanes.get(session.activeLane)?.earlyDuration ?? 0;
-        if (sid === servingSolo && lastHandoff === handoff && lastEarlyDuration === earlyDuration &&
+        const lane = session?.lanes.get(session.activeLane);
+        const earlyDuration = lane?.earlyDuration ?? 0;
+        const split = !!lane?.split;
+        if (sid === servingSolo && lastHandoff === handoff && lastEarlyDuration === earlyDuration && lastSplit === split &&
             (sid === null || now - lastPlaybackAt < 2000)) return;
         lastEarlyDuration = earlyDuration;
+        lastSplit = split;
         lastHandoff = handoff;
         servingSolo = sid;
         lastPlaybackAt = now;
         const status = { serving: sid !== null };
         if (handoff) status.handoff = handoff;
         if (earlyDuration) status.earlyDuration = earlyDuration;
+        if (split) status.split = true;
         onPlaybackStatus(status);
     }
 
@@ -75,6 +83,14 @@ async function startPlaybackServer({
     const server = createServer(async (request, response) => {
         try {
             const path = request.url.split('?')[0];
+            const part = /^\/([a-f0-9-]{36})\/(\d{1,2})\/(\d+)\/([01])\.ts$/.exec(path);
+            if (part && request.method === 'GET' && request.headers.host === authority) {
+                const parts = sessions.get(part[1])?.lanes.get(Number(part[2]))?.window.parts;
+                const data = await parts?.read(Number(part[3]), Number(part[4]));
+                response.writeHead(data ? 200 : 404, { 'Access-Control-Allow-Origin': '*',
+                    'Cache-Control': 'no-store', 'Content-Type': 'application/octet-stream' }).end(data ?? '');
+                return;
+            }
             const match = /^\/([a-f0-9-]{36})\/(\d{1,2})\.m3u8$/.exec(path);
             const session = match && sessions.get(match[1]);
             const index = match && Number(match[2]);
@@ -91,6 +107,9 @@ async function startPlaybackServer({
             session.touched = performance.now();
             session.activeLane = index;
             const lane = laneFor(session, index);
+            if (lane.loadEarly && readMedia && session.soloId === currentSolo) {
+                lane.window.parts ??= new PartWindow(base + '/' + match[1] + '/' + index, session.signal, readPrefix, readMedia, cache);
+            }
             const body = await lane.playlist(session.soloId === currentSolo);
             if (session.soloId === currentSolo && session.activeLane === index && !session.signal.aborted) {
                 reportAds(lane.hasRecentAds());
@@ -143,6 +162,9 @@ async function startPlaybackServer({
             }
             const route = randomUUID();
             const session = new PlaybackSession(master, primaryContext, lookup, controller);
+            signal.addEventListener('abort', () => {
+                for (const lane of session.lanes.values()) lane.window.parts?.release();
+            }, { once: true });
             session.soloId = soloId;
             session.streamId = args.stream_id;
             sessions.set(route, session);
@@ -179,6 +201,7 @@ async function startPlaybackServer({
             shutdown.abort();
             for (const session of sessions.values()) session.controller.abort();
             sessions.clear();
+            cache.clear();
             await new Promise(done => {
                 server.close(done);
                 server.closeAllConnections();

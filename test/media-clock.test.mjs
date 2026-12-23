@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { tsTimestamp, mp4Init, mp4Timestamp } from '../src/media-clock.mjs';
 import { readPrefix, Timeline } from '../src/timeline.mjs';
+import { Boundary, PartWindow } from '../src/parts.mjs';
 
 function box(type, ...parts) {
   const body = Buffer.concat(parts);
@@ -36,6 +37,77 @@ function tsPacket(payload, { adaptation = false } = {}) {
   else { b[3]=0x10; payload.copy(b, 4); }
   return b;
 }
+
+test('CMAF waits for a complete video moof and leaves the preceding mdat intact', () => {
+  const parser = new Boundary({ trackId: 7, timescale: 90000 });
+  const head = Buffer.concat([fragment(7, 1, 90000), box('mdat', Buffer.alloc(300)),
+    fragment(2, 0, 172800), box('mdat', Buffer.alloc(50))]);
+  const data = Buffer.concat([head, fragment(7, 1, 171000)]);
+  assert.equal(parser.scan(data.subarray(0, 19)), undefined);
+  assert.equal(parser.scan(data.subarray(0, data.length - 1)), undefined);
+  assert.deepEqual(parser.scan(data), { offset: head.length, seconds: 0.9 });
+  assert.throws(() => new Boundary({}).scan(Buffer.alloc(8)));
+});
+
+test('TS cuts at a timestamped video PES, ignoring interleaved audio', () => {
+  const audio = encodePts(81000);
+  audio[3] = 0xc0;
+  const bytes = Buffer.concat([tsPacket(encodePts(0)), tsPacket(audio),
+    tsPacket(encodePts(81000), { adaptation: true })]);
+  const parser = new Boundary(null);
+  assert.equal(parser.scan(bytes.subarray(0, 500)), undefined);
+  assert.deepEqual(parser.scan(bytes), { offset: 376, seconds: 0.9 });
+});
+
+test('an interrupted tail retries the same sequence without moving its split', async () => {
+  const head = tsPacket(encodePts(0)), cut = tsPacket(encodePts(81000)), end = tsPacket(encodePts(126000));
+  const cache = new Map();
+  let reads = 0;
+  async function* open() {
+    reads++;
+    yield Buffer.concat([head, cut]);
+    if (reads === 1) throw Error('disconnected');
+    yield end;
+  }
+  const controller = new AbortController();
+  const parts = new PartWindow('http://localhost/', controller.signal, null, open, cache);
+  const window = { window: [{ sequence: 10 }] };
+  for (let sn = 11; sn <= 17; sn++) {
+    const hint = { liveSequence: sn, duration: 2 };
+    assert.equal(await parts.prepare(window, hint, true), true);
+    parts.visible = sn;
+    assert.deepEqual(await parts.read(sn, 0), head);
+    assert.deepEqual(await parts.read(sn, 1), Buffer.concat([cut, end]));
+    assert.ok(cache.size <= 4);
+  }
+  assert.equal(reads, 8);
+  assert.deepEqual(await parts.read(11, 0), head);
+  assert.equal(reads, 9, 'older video is fetched again only on demand');
+  window.window[0].sequence = 16;
+  await parts.prepare(window, null, false);
+  assert.equal(parts.extra, 5);
+  assert.equal(await parts.read(11, 0), null);
+  controller.abort();
+  assert.equal(await parts.read(17, 0), null);
+});
+
+test('unsupported or oversized media stays whole, and retries are bounded', async () => {
+  let reads = 0;
+  const parts = new PartWindow('http://localhost/', new AbortController().signal, null, async function* () {
+    reads++;
+    yield Buffer.alloc(8 * 1024 * 1024 + 1);
+  }, new Map());
+  const win = { window: [{ sequence: 1 }] };
+  const first = { duration: 2, liveSequence: 5 };
+  assert.equal(await parts.prepare(win, first, false), false);
+  assert.equal(await parts.prepare(win, first, true), false);
+  assert.equal(reads, 0, 'do not change a previously listed whole segment');
+  for (const liveSequence of [6, 6, 7, 8]) {
+    assert.equal(await parts.prepare(win, { duration: 2, liveSequence }, true), false);
+    assert.equal(parts.append([], liveSequence, first), false);
+  }
+  assert.equal(reads, 1);
+});
 
 test('TS PTS reads a PES after adaptation field and prefers video', () => {
   const v = 90000n * 1234n, a = 90000n * 9n;

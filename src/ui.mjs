@@ -8,6 +8,9 @@ const STATUS_TIMEOUT_MS = 8000;
 const TOGGLE_LABEL = 'Show ad status';
 const PLAYER_CONTAINER = '.video-player-container';
 const EARLY_MARGIN_SECS = 0.1;
+// A typical two-second segment now refills in ~0.85s and ~1.15s.
+// Cover the longer interval and a small amount of delivery jitter.
+const SPLIT_RESERVE_SECS = 1.38;
 const PUBLISHED_RESERVE_SECS = 2.2;
 const INITIAL_SEEK_TOLERANCE_SECS = 0.25;
 const LEGACY_TITLE = 'Ad-free via plugin';
@@ -188,7 +191,7 @@ function mountBadge(isBlocking) {
     };
 }
 
-export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDuration = () => 0) {
+export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDuration = () => 0, isSplit = () => false) {
     const sources = new WeakMap();
     const playerSelector = PLAYER_CONTAINER + ' video';
     const mediaPrototype = globalThis.HTMLMediaElement?.prototype;
@@ -226,11 +229,14 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
         const ahead = end - video.currentTime;
         const early = getEarlyDuration();
         const reserve = early ? early + EARLY_MARGIN_SECS : PUBLISHED_RESERVE_SECS;
-        const position = end - Math.max(target, reserve);
+        const partial = early && isSplit() && target <= 2;
+        const position = end - (partial ? SPLIT_RESERVE_SECS : Math.max(target, reserve));
+        const movement = video.currentTime - position;
         // Only adjust the host's automatic initial placement, before playback.
         // Leave user-selected positions and the host's larger cushions alone.
-        if (position <= buffer.start(last) || Math.abs(ahead - target) > INITIAL_SEEK_TOLERANCE_SECS ||
-            video.currentTime - position < 0.05) return;
+        if (Math.min(video.currentTime, position) <= buffer.start(last) ||
+            Math.abs(ahead - target) > INITIAL_SEEK_TOLERANCE_SECS ||
+            (partial ? Math.abs(movement) : movement) < 0.05) return;
         try { video.currentTime = position; }
         catch { log('Could not set the initial live buffer'); }
     }
@@ -300,6 +306,7 @@ export function activate(api) {
     let refreshId = 0;
     let startupTarget = null;
     let earlyDuration = 0;
+    let split = false;
     let startupDiagnostics = false;
     const isServing = () => state.serving && state.provider === api.pluginId && state.runtime === 'on';
     const notice = mountResolutionNotice(isServing);
@@ -308,7 +315,7 @@ export function activate(api) {
         if (startupDiagnostics) {
             void window.__TAURI_INTERNALS__.invoke('log_frontend_diag', { message: '[CleanFeed] ' + message }).catch(() => {});
         }
-    }, () => earlyDuration);
+    }, () => earlyDuration, () => split);
     const latency = watchPlayerLatency(api, (target, startsAtLive, diagnostics) => {
         startupTarget = startsAtLive ? target : null;
         startupDiagnostics = diagnostics;
@@ -383,6 +390,7 @@ export function activate(api) {
             const serving = payload.value?.serving === true;
             const duration = payload.value?.earlyDuration;
             earlyDuration = serving && Number.isFinite(duration) && duration >= 0.9 && duration <= 2.1 ? duration : 0;
+            split = serving && payload.value?.split === true;
             update({ serving });
             const handoff = payload.value?.handoff;
             if (stalled(isServing() && document.querySelector(PLAYER_CONTAINER + ' video'), handoff)) {

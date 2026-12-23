@@ -1,6 +1,6 @@
 id = "community.mrcool-888.cleanfeed"
 name = "Twitch CleanFeed"
-version = "2.1.2"
+version = "2.1.3"
 author = "MrCool-888"
 tier = "C"
 description = "Blocks detected Twitch live ads and sets a 1-second live target the first time CleanFeed is enabled."

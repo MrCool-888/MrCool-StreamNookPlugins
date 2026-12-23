@@ -195,6 +195,7 @@ class MediaLane {
 
     async publish(sample) {
         this.earlyDuration = 0;
+        this.split = false;
         if (this.session.signal.aborted) return null;
         // Try a different clean profile in this same reload on a clock mismatch.
         for (let attempt = 0; sample && attempt < 2; attempt++) {
@@ -223,6 +224,11 @@ class MediaLane {
         const early = this.loadEarly && !sample.stitched && performance.now() - sample.at < SAMPLE_MAX_AGE
             ? this.window.inProgress() : null;
         this.earlyDuration = early?.duration ?? 0;
+        if (this.window.parts) {
+            const tight = Number.isFinite(target) && target > 0 && target <= 2;
+            this.split = await this.window.parts.prepare(this.window, early, tight);
+            if (this.session.signal.aborted) return null;
+        }
         return this.window.render(true, target, early);
     }
 

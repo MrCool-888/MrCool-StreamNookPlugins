@@ -335,9 +335,10 @@ class LiveWindow {
         if (!first) return null;
         const last = this.window.at(-1);
         if (early) this.earlySequence = early.liveSequence;
+        if (this.parts) this.parts.visible = early?.liveSequence ?? last.sequence;
         const version = this.window.some(item => item.segment.map) ? Math.max(6, this.version) : this.version;
         const lines = ['#EXTM3U', '#EXT-X-VERSION:' + version, '#EXT-X-TARGETDURATION:' + this.targetDuration,
-            '#EXT-X-MEDIA-SEQUENCE:' + first.sequence, '#EXT-X-DISCONTINUITY-SEQUENCE:' + this.discontinuities];
+            '#EXT-X-MEDIA-SEQUENCE:' + (first.sequence + (this.parts?.extra ?? 0)), '#EXT-X-DISCONTINUITY-SEQUENCE:' + this.discontinuities];
         if (withHints && !this.ended && Number.isFinite(targetLatency) && targetLatency > 0 &&
             targetLatency < STARTUP_BUFFER) {
             // Include the in-progress segment in the start offset. The host
@@ -360,13 +361,17 @@ class LiveWindow {
             if (item.segment.map && (item.segment.map !== lastMap || item.discontinuity)) lines.push('#EXT-X-MAP:URI="' + item.segment.map + '"');
             lastMap = item.segment.map;
             if (item.date >= 0) lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(item.date).toISOString());
-            lines.push('#EXTINF:' + item.segment.duration + ',live', item.segment.uri);
+            if (!this.parts?.append(lines, item.sequence, item.segment)) {
+                lines.push('#EXTINF:' + item.segment.duration + ',live', item.segment.uri);
+            }
         }
         if (early) {
             // Keep the confirmed sequence separate for freshness, clock checks
             // and ad recovery. Do not advertise the second hint to another relay.
             if (this.nextDate >= 0) lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(this.nextDate).toISOString());
-            lines.push('#EXTINF:' + early.duration + ',live', early.uri);
+            if (!this.parts?.append(lines, early.liveSequence, early)) {
+                lines.push('#EXTINF:' + early.duration + ',live', early.uri);
+            }
         } else if (withHints && !this.ended) {
             for (let number = last.sequence + 1; number <= last.sequence + 2; number++) {
                 const hint = this.hints.find(hint => hint.liveSequence === number);

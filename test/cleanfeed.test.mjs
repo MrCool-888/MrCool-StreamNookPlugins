@@ -457,6 +457,61 @@ test('Windows opens just the in-progress segment while the confirmed edge stays 
     assert.doesNotMatch(switched, /adsquared/);
 });
 
+test('Windows serves a split only on the active solo route and withdraws it on an ad', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = { main: withFutureHint(media(100, 102), 104) };
+    const updates = [];
+    const tail = Promise.withResolvers();
+    t.after(() => tail.resolve());
+    const packet = pts => {
+        const bytes = Buffer.alloc(188);
+        bytes.set([0x47, 0x40, 1, 0x10, 0, 0, 1, 0xe0, 0, 0, 0, 0x80, 5, 0x21,
+            pts >>> 22, (pts >>> 14 & 254) | 1, pts >>> 7, (pts << 1 & 254) | 1]);
+        return bytes;
+    };
+    let reads = 0;
+    const { load, resolve, result, end } = await relay(t, feeds, undefined, status => updates.push(status), {
+        getTargetLatency: () => 2,
+        readMedia: async function* () {
+            reads++;
+            yield Buffer.concat([packet(0), packet(81000)]);
+            await tail.promise;
+            yield packet(135000);
+        },
+    });
+    const first = await load();
+    assert.equal(updates.at(-1).split, true);
+    assert.match(first, /#EXTINF:0\.9,live\nhttp:\/\/127\.0\.0\.1:\d+\/.*\/103\/0\.ts\n#EXTINF:1\.1,live/);
+    const urls = first.split('\n').filter(line => line.startsWith('http://'));
+    assert.equal(urls.length, 2);
+    const head = await fetch(urls[0]);
+    assert.equal(head.headers.get('access-control-allow-origin'), '*');
+    assert.deepEqual(Buffer.from(await head.arrayBuffer()), packet(0));
+    tail.resolve();
+    assert.deepEqual(Buffer.from(await (await fetch(urls[1])).arrayBuffer()), Buffer.concat([packet(81000), packet(135000)]));
+    assert.equal((await fetch(urls[0].replace('/103/', '/999/'))).status, 404);
+    assert.equal((await fetch(urls[0], { method: 'POST' })).status, 404);
+    assert.equal(await load(), first);
+    const tile = await resolve('tile');
+    assert.doesNotMatch(await tile.load(), /http:\/\/127/);
+    assert.equal(reads, 1);
+    feeds.main = withFutureHint(media(101, 103), 105);
+    now += 2100;
+    const next = await load();
+    assert.ok(next.includes(urls[1]), 'confirming the segment preserves its two playlist entries');
+    const lastUrl = next.trim().split('\n').at(-1);
+    assert.match(lastUrl, /\/104\/1\.ts/);
+    feeds.main = AD;
+    now += 2100;
+    const held = await load();
+    assert.doesNotMatch(held, /\/104\/|adsquared/);
+    assert.equal((await fetch(lastUrl)).status, 404);
+    assert.equal(updates.at(-1).split, undefined);
+    end({ stream_id: 'solo', sid: result.sid });
+    assert.equal((await fetch(urls[0])).status, 404);
+});
+
 test('early loading skips discontinuities, abnormal durations and changed maps', async t => {
     let now = 0;
     t.mock.method(performance, 'now', () => now);
@@ -1089,5 +1144,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.2', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.3', hooks: [] }, {}, null, null]);
 });

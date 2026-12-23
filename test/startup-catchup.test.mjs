@@ -32,7 +32,7 @@ function setup(t, options = {}) {
     const originalDocument = globalThis.document;
     globalThis.document = document;
     const startup = mountLiveStart(options.isServing ?? (() => true), options.getTarget ?? (() => 2),
-        options.log ?? (() => {}), options.getEarlyDuration);
+        options.log ?? (() => {}), options.getEarlyDuration, options.isSplit);
     t.after(() => {
         if (listeners.size) startup.dispose();
         if (originalDocument === undefined) delete globalThis.document;
@@ -43,6 +43,25 @@ function setup(t, options = {}) {
         emit(type, fields) { listeners.get(type)?.({ type, target: video, ...fields }); },
     };
 }
+
+test('split delivery places the player before its first frame and never seeks again', t => {
+    const s = setup(t, { isSplit: () => true, getEarlyDuration: () => 2, video: { currentTime: 27 } });
+    s.emit('play');
+    assert.equal(s.video.currentTime, 27.62);
+    s.emit('playing');
+    s.video.buffered = ranges([[20, 31]]);
+    for (const event of ['timeupdate', 'waiting', 'progress', 'playing', 'play']) s.emit(event);
+    assert.equal(s.video.currentTime, 27.62);
+});
+
+test('split delivery preserves larger cushions and disconnected ranges', t => {
+    const s = setup(t, { isSplit: () => true, getEarlyDuration: () => 2, video: { currentTime: 25 } });
+    s.emit('play');
+    assert.equal(s.video.currentTime, 25);
+    Object.assign(s.video, { currentSrc: 'new', currentTime: 27, buffered: ranges([[20, 27], [27.4, 29]]) });
+    s.emit('play');
+    assert.equal(s.video.currentTime, 27);
+});
 
 test('early video opens with just one segment plus jitter protection at a tight target', t => {
     const s = setup(t, { getEarlyDuration: () => 2, getTarget: () => 1, video: { currentTime: 28 } });

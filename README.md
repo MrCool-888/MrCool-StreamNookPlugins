@@ -28,7 +28,9 @@ Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook. 
 
 CleanFeed sets StreamNook’s **Target latency** to **1.0 s** the first time it initializes this setting. Later changes in **Settings → Player → Latency & Buffering** are kept. The target controls how much video is buffered ahead of playback. Total delay also depends on Twitch’s publishing schedule, the player and your connection.
 
-CleanFeed 2.1.2 starts closer to live on Windows. When you open one live stream, CleanFeed fetches its playlist as the player opens. If Twitch offers an early download, the newest segment now counts toward the startup buffer. The first frame can take a little longer to appear while that segment arrives. CleanFeed no longer jumps forward after playback begins.
+CleanFeed 2.1.3 reduces live delay on Windows when watching one stream with **Target latency** set between **1 and 2 seconds**. On supported Twitch broadcasts, the player can start decoding part of the next segment while the rest downloads. CleanFeed sets the starting position before the first frame and leaves playback alone after that.
+
+With this mode active, CleanFeed keeps about 1.38 seconds of video ahead at startup. A target above 2 seconds keeps whole-segment playback. The saved setting stays unchanged. Channels without early downloads, unsupported formats and slow responses use the whole-segment path. Actual delay varies by channel and connection.
 
 Around ad breaks, stream changes or missing download hints, CleanFeed uses confirmed video. It also prepares a backup playlist in parallel so an ad break can switch to a clean feed sooner. This approach was inspired by [AdParry](https://github.com/adparry/adparry/blob/main/extension/src/worker-hook.js).
 
@@ -67,7 +69,9 @@ The engine keeps backup video within the selected codec and container so the pla
 
 CleanFeed also checks the media clock when switching profiles, following the recovery changes in [PlugPlayStudio Twitch Adblock v2.1.1](https://github.com/PlugPlayStudio/twitch-adblock/releases/tag/v2.1.1). It can request the first 64 KiB of a segment or initialization file directly from Twitch. If the clocks disagree or repeated backup deliveries leave the player stuck, it temporarily skips that profile and looks for another clean feed.
 
-On Windows, CleanFeed uses StreamNook’s `playback.resolve` hook and gives each rendition a local playlist URL. On Android, StreamNook supplies the player’s playlists through its plugin API. The player downloads video directly from Twitch on both platforms. Starting with Android Plugin Preview 1.0.15, the player moves back toward your chosen live delay after a stall when new segments arrive. [StreamNook playback hooks](https://docs.streamnook.app/api-hooks)
+On Windows, CleanFeed uses StreamNook’s `playback.resolve` hook and gives each rendition a local playlist URL. For early delivery, CleanFeed fetches the segment directly from Twitch, separates it at an existing media boundary and serves both pieces over the local connection. Its in-memory cache holds up to four segments. CleanFeed does not save video to disk. The player downloads ordinary whole segments directly from Twitch.
+
+On Android, StreamNook supplies the player’s playlists through its plugin API. The Android player downloads video directly from Twitch. Starting with Android Plugin Preview 1.0.15, the player moves back toward your chosen live delay after a stall when new segments arrive. [StreamNook playback hooks](https://docs.streamnook.app/api-hooks)
 
 For ad blocking in a browser, use GiginoTV’s original userscript. The standalone Twitch CleanFeed browser repository is archived at v1.2.9. [GiginoTV/Twitch-Adblock](https://github.com/GiginoTV/Twitch-Adblock) · [Browser CleanFeed archive](https://github.com/MrCool-888/twitch-cleanfeed)
 

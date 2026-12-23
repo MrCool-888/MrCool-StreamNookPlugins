@@ -33,7 +33,8 @@ function setup(t, options = {}) {
     globalThis.document = document;
     let now = 100;
     t.mock.method(performance, 'now', () => now);
-    const catchup = mountStartupCatchup(options.isServing ?? (() => true), options.getTarget ?? (() => 2), options.log ?? (() => {}));
+    const catchup = mountStartupCatchup(options.isServing ?? (() => true), options.getTarget ?? (() => 2),
+        options.log ?? (() => {}), options.getEarlyDuration);
     t.after(() => {
         if (listeners.size) catchup.dispose();
         if (originalDocument === undefined) delete globalThis.document;
@@ -45,6 +46,62 @@ function setup(t, options = {}) {
         advance(ms) { now += ms; },
     };
 }
+
+test('early requests keep just one segment and a refill margin on a cold start', t => {
+    const s = setup(t, { getEarlyDuration: () => 2, video: { currentTime: 27 } });
+    s.emit('play');
+    assert.equal(s.video.currentTime, 26.65);
+    s.emit('seeked');
+    s.emit('playing');
+    s.advance(650);
+    s.video.buffered = ranges([[20, 31]]);
+    s.emit('progress');
+    assert.equal(s.video.currentTime, 28.8);
+});
+
+test('a refill before playback settles waits for the next append to catch up', t => {
+    const s = setup(t, { getEarlyDuration: () => 2 });
+    s.emit('playing');
+    s.advance(200);
+    s.video.buffered = ranges([[20, 31]]);
+    s.emit('progress');
+    s.advance(700);
+    s.emit('timeupdate');
+    s.catchup.refresh();
+    assert.equal(s.video.currentTime, 24);
+    s.advance(1300);
+    s.video.buffered = ranges([[20, 33]]);
+    s.emit('timeupdate');
+    assert.equal(s.video.currentTime, 30.8);
+});
+
+test('sustained excess delay is corrected only after consecutive refills, with manual seeks taking priority', t => {
+    const s = setup(t, { getEarlyDuration: () => 2 });
+    s.emit('playing');
+    s.advance(8000);
+    s.emit('timeupdate');
+    s.video.buffered = ranges([[20, 31]]);
+    s.emit('progress');
+    s.emit('timeupdate');
+    assert.equal(s.video.currentTime, 24);
+    s.video.buffered = ranges([[20, 33]]);
+    s.emit('progress');
+    assert.equal(s.video.currentTime, 30.8);
+    s.emit('seeked');
+    s.video.buffered = ranges([[20, 35]]);
+    s.emit('progress');
+    s.video.buffered = ranges([[20, 37]]);
+    s.emit('progress');
+    assert.equal(s.video.currentTime, 30.8, 'no repeated jump during cooldown');
+    s.video.currentTime = 26;
+    s.emit('seeking');
+    s.advance(20000);
+    for (const end of [39, 41, 43]) {
+        s.video.buffered = ranges([[20, end]]);
+        s.emit('progress');
+    }
+    assert.equal(s.video.currentTime, 26);
+});
 
 test('the first native seek leaves more playable video and catch-up waits for another append', t => {
     const originalMediaElement = globalThis.HTMLMediaElement;

@@ -24,6 +24,7 @@ async function startPlaybackServer({
     let lastStatusAt = -Infinity;
     let servingSolo = null;
     let lastHandoff;
+    let lastEarlyDuration = 0;
     let lastPlaybackAt = -Infinity;
 
     function reportAds(blocking) {
@@ -42,12 +43,19 @@ async function startPlaybackServer({
 
     function reportPlayback(sid) {
         const now = performance.now();
-        const handoff = handoffId(sessions.get(sid));
-        if (sid === servingSolo && lastHandoff === handoff && (sid === null || now - lastPlaybackAt < 2000)) return;
+        const session = sessions.get(sid);
+        const handoff = handoffId(session);
+        const earlyDuration = session?.lanes.get(session.activeLane)?.earlyDuration ?? 0;
+        if (sid === servingSolo && lastHandoff === handoff && lastEarlyDuration === earlyDuration &&
+            (sid === null || now - lastPlaybackAt < 2000)) return;
+        lastEarlyDuration = earlyDuration;
         lastHandoff = handoff;
         servingSolo = sid;
         lastPlaybackAt = now;
-        onPlaybackStatus(handoff ? { serving: true, handoff } : { serving: sid !== null });
+        const status = { serving: sid !== null };
+        if (handoff) status.handoff = handoff;
+        if (earlyDuration) status.earlyDuration = earlyDuration;
+        onPlaybackStatus(status);
     }
 
     function laneFor(session, index) {
@@ -57,7 +65,8 @@ async function startPlaybackServer({
                 if (session.soloId === currentSolo && session.activeLane === index && !session.signal.aborted) {
                     reportAds(blocking);
                 }
-            }, { getTargetLatency: session.soloId === null ? undefined : getTargetLatency, readPrefix });
+            }, { getTargetLatency: session.soloId === null ? undefined : getTargetLatency, readPrefix,
+                loadEarly: session.soloId !== null && session.master.variants[index].height > 0 });
             session.lanes.set(index, lane);
         }
         return lane;

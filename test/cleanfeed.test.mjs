@@ -422,6 +422,64 @@ test('an ad handoff can take compatible video that is one segment closer to live
     assert.doesNotMatch(switched, /source-backup|adsquared/);
 });
 
+function withFutureHint(playlist, number) {
+    return playlist + '#EXT-X-TWITCH-PREFETCH:' + CDN + '/live/' + number + '.ts?session=a\n';
+}
+
+test('Windows opens just the in-progress segment while the confirmed edge stays authoritative', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = { main: withFutureHint(media(100, 102), 104), embed: AD };
+    const updates = [];
+    const { load, resolve } = await relay(t, feeds, undefined, status => updates.push(status), { getTargetLatency: () => 2 });
+    const first = await load();
+    assert.match(first, /#EXTINF:2,live\n[^\n]+\/103\.ts/);
+    assert.doesNotMatch(first, /104\.ts|PREFETCH/);
+    assert.match(first, /TIME-OFFSET=-5\.5,PRECISE=NO/, 'two finished segments can still fill the startup gate');
+    assert.equal(updates.at(-1).earlyDuration, 2);
+    assert.equal(await load(), first);
+    const tile = await resolve('tile');
+    assert.match(await tile.load(), /#EXT-X-TWITCH-PREFETCH:[^\n]+\/103\.ts/);
+    now += 2100;
+    feeds.main = withFutureHint(media(101, 103), 105);
+    const advanced = await load();
+    assert.equal(advanced.match(/\/103\.ts/g)?.length, 1);
+    assert.match(advanced, /#EXTINF:2,live\n[^\n]+\/104\.ts/);
+    now += 2100;
+    feeds.main = AD;
+    const held = await load();
+    assert.doesNotMatch(held, /104\.ts|Amazon|adsquared|PREFETCH/);
+    assert.equal(updates.at(-1).earlyDuration, undefined);
+    feeds.embed = withFutureHint(media(103, 105, { path: 'backup' }), 107);
+    now += 2100;
+    const switched = await load();
+    assert.match(switched, /backup\/104\.ts[^\n]*\n#EXT-X-DISCONTINUITY\n#EXT-X-TWITCH-LIVE-SEQUENCE:105/);
+    assert.doesNotMatch(switched, /adsquared/);
+});
+
+test('early loading skips discontinuities, abnormal durations and changed maps', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = {};
+    const server = await relay(t, feeds);
+    const clean = withFutureHint(media(100, 102), 104);
+    for (const text of [
+        clean.replace('#EXT-X-TWITCH-PREFETCH:', '#EXT-X-PREFETCH-DISCONTINUITY\n#EXT-X-TWITCH-PREFETCH:'),
+        clean.replace('#EXT-X-TWITCH-PREFETCH:', '#EXT-X-MAP:URI="init2.mp4"\n#EXT-X-TWITCH-PREFETCH:'),
+        clean.replaceAll('#EXTINF:2,', '#EXTINF:6,'),
+        clean.replace('/live/103.ts', '/adsquared/103.ts'),
+        clean.replace('live/103.ts', 'live/102.ts'),
+        clean.replace('#EXTINF:2,live\n' + CDN + '/live/102', '#EXTINF:2,\n' + CDN + '/live/102'),
+    ]) {
+        feeds.main = text;
+        now += 3000;
+        const { load } = await server.resolve();
+        const body = await load();
+        assert.doesNotMatch(body, /#EXTINF:[^\n]+\n[^\n]+\/103\.ts|adsquared/);
+        assert.ok((body.match(/#EXTINF:/g) ?? []).length <= 3);
+    }
+});
+
 test('a tight solo target starts with enough published video to clear StreamNook’s buffer gate', async t => {
     let now = 0;
     let target = 2;
@@ -990,5 +1048,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.0', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.1', hooks: [] }, {}, null, null]);
 });

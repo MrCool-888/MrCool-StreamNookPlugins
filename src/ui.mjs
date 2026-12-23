@@ -12,6 +12,9 @@ const STARTUP_WINDOW_MS = 7000;
 const MIN_STARTUP_JUMP_SECS = 0.75;
 const MIN_FORWARD_BUFFER_SECS = 2;
 const FIRST_PLAY_BUFFER_SECS = 3.5;
+const INITIAL_MARGIN_SECS = 0.35;
+const REFILL_MARGIN_SECS = 0.2;
+const DRIFT_COOLDOWN_MS = 15000;
 const INITIAL_SEEK_TOLERANCE_SECS = 0.25;
 const LEGACY_TITLE = 'Ad-free via plugin';
 const LEGACY_DETAIL = 'An installed plugin resolved this stream through CleanFeed.';
@@ -191,7 +194,7 @@ function mountBadge(isBlocking) {
     };
 }
 
-export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
+export function mountStartupCatchup(isServing, getTarget, log = () => {}, getEarlyDuration = () => 0) {
     const sources = new WeakMap();
     const playerSelector = PLAYER_CONTAINER + ' video';
     const mediaPrototype = globalThis.HTMLMediaElement?.prototype;
@@ -226,8 +229,10 @@ export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
         // minus the target. Before any frame plays, keep part of the first
         // segment as well so the very first refill can arrive in time.
         if (Math.abs(end - video.currentTime - target) > INITIAL_SEEK_TOLERANCE_SECS) return;
-        const position = Math.max(buffer.start(last) + 0.05, end - FIRST_PLAY_BUFFER_SECS);
-        if (video.currentTime - position < MIN_STARTUP_JUMP_SECS) return;
+        const early = getEarlyDuration();
+        const reserve = early ? early + INITIAL_MARGIN_SECS : FIRST_PLAY_BUFFER_SECS;
+        const position = Math.max(buffer.start(last) + 0.05, end - reserve);
+        if (video.currentTime - position < (early ? 0.25 : MIN_STARTUP_JUMP_SECS)) return;
 
         source.pendingSeek = position;
         source.seekAt = performance.now();
@@ -263,12 +268,13 @@ export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
         const now = performance.now();
         startup = { video, source, startedAt: now, readyAt: now };
         const buffer = video.buffered;
+        source.lastEnd = buffer.length ? buffer.end(buffer.length - 1) : 0;
         if (isServing() && isLive(video) && buffer.length) {
             log(`Live playback started with ${(buffer.end(buffer.length - 1) - video.currentTime).toFixed(2)}s buffered ahead`);
         }
     }
 
-    function catchUp() {
+    function catchUp(refilled = false) {
         if (!startup) return;
         const { video, source, startedAt, readyAt } = startup;
         const now = performance.now();
@@ -296,8 +302,14 @@ export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
         if (source.reserveEnd !== null && end - source.reserveEnd < MIN_STARTUP_JUMP_SECS) return;
         // Once the first refill has landed, use the actual downloaded edge.
         // StreamNook can report the same end for seekable and buffered indefinitely.
-        const position = end - Math.max(target, MIN_FORWARD_BUFFER_SECS);
-        if (Number.isFinite(position) && position >= video.currentTime + MIN_STARTUP_JUMP_SECS) {
+        const early = getEarlyDuration();
+        // On an early download, the end of the newest append is close to
+        // live only at delivery. Waiting half a segment after that append
+        // adds the same half segment to the lasting playback delay.
+        if (early && !refilled) return;
+        const reserve = early ? early + REFILL_MARGIN_SECS : MIN_FORWARD_BUFFER_SECS;
+        const position = end - Math.max(target, reserve);
+        if (Number.isFinite(position) && position >= video.currentTime + (early ? 0.4 : MIN_STARTUP_JUMP_SECS)) {
             const advance = position - video.currentTime;
             source.pendingSeek = position;
             source.pendingCatchup = true;
@@ -330,7 +342,29 @@ export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
         }
     }
     function tick({ target }) {
-        if (startup?.video === target) catchUp();
+        const source = sources.get(target);
+        const early = getEarlyDuration();
+        let refilled = false;
+        if (source?.started && !source.manual && !target.paused && !target.seeking &&
+            !target.ended && target.currentSrc === source.id && target.buffered.length && isServing() && isLive(target)) {
+            const end = target.buffered.end(target.buffered.length - 1);
+            const now = performance.now();
+            // Compare buffer peaks only at refills, never the low point between
+            // two appends. Require two excess peaks and avoid repeated seeking.
+            if (end > source.lastEnd + 0.5) {
+                refilled = true;
+                source.lastEnd = end;
+                const gap = getTarget();
+                const excess = end - target.currentTime - Math.max(gap, early + REFILL_MARGIN_SECS);
+                const behind = early > 0 && Number.isFinite(gap) && gap > 0 && excess >= 1 && target.readyState >= 3 &&
+                    source.pendingSeek === null && now - (source.seekAt ?? -Infinity) >= DRIFT_COOLDOWN_MS;
+                if (behind && source.behind && !startup) {
+                    startup = { video: target, source, startedAt: now, readyAt: now - STARTUP_SETTLE_MS };
+                }
+                source.behind = behind;
+            }
+        }
+        if (startup?.video === target) catchUp(refilled);
     }
     function onSeek({ target }) {
         const source = sourceFor(target);
@@ -340,7 +374,8 @@ export function mountStartupCatchup(isServing, getTarget, log = () => {}) {
         preserveInitialBuffer(target);
     }
     function onUserInput(event) {
-        if (!event.isTrusted || (event.type === 'pointerdown' && !event.target?.closest?.(PLAYER_CONTAINER))) return;
+        if (!event.isTrusted || (event.type === 'pointerdown' && !event.target?.closest?.(PLAYER_CONTAINER)) ||
+            (event.type === 'keydown' && event.target?.closest?.('input,textarea,[contenteditable="true"]'))) return;
         const video = document.querySelector(playerSelector);
         const source = sourceFor(video);
         if (source) source.manual = true;
@@ -439,6 +474,7 @@ export function activate(api) {
     const eventDisposers = new Set();
     let refreshId = 0;
     let startupTarget = null;
+    let earlyDuration = 0;
     let startupDiagnostics = false;
     const isServing = () => state.serving && state.provider === api.pluginId && state.runtime === 'on';
     const notice = mountResolutionNotice(isServing);
@@ -447,7 +483,7 @@ export function activate(api) {
         if (startupDiagnostics) {
             void window.__TAURI_INTERNALS__.invoke('log_frontend_diag', { message: '[CleanFeed] ' + message }).catch(() => {});
         }
-    });
+    }, () => earlyDuration);
     const latency = watchPlayerLatency(api, (target, startsAtLive, diagnostics) => {
         startupTarget = startsAtLive ? target : null;
         startupDiagnostics = diagnostics;
@@ -522,6 +558,8 @@ export function activate(api) {
         if (payload.slot === PLAYBACK_SLOT) {
             window.clearTimeout(playbackExpiration);
             const serving = payload.value?.serving === true;
+            const duration = payload.value?.earlyDuration;
+            earlyDuration = serving && Number.isFinite(duration) && duration >= 0.9 && duration <= 2.1 ? duration : 0;
             update({ serving });
             const handoff = payload.value?.handoff;
             if (stalled(isServing() && document.querySelector(PLAYER_CONTAINER + ' video'), handoff)) {

@@ -104,12 +104,15 @@ function parse(text, base, knownLive = false) {
             }
             else if (line.startsWith('#EXT-X-CUE-OUT')) { cueOut = true; out.ads = true; }
             else if (line.startsWith('#EXT-X-CUE-IN')) { cueOut = false; stitchedBreak = false; }
-            else if (line === '#EXT-X-PREFETCH-DISCONTINUITY') prefetchDiscontinuity = true;
+            else if (line === '#EXT-X-PREFETCH-DISCONTINUITY') {
+                prefetchDiscontinuity = true;
+                out.prefetchBoundary = true;
+            }
             else if (line.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
                 const uri = resolve(base, value(line));
                 const blocked = cueOut || adResource(uri);
                 if (blocked) out.ads = true;
-                if (!blocked && !prefetchDiscontinuity) out.hints.push({ liveSequence: seq, uri, map });
+                if (!blocked && !prefetchDiscontinuity && !discontinuity) out.hints.push({ liveSequence: seq, uri, map });
                 if (seq !== null) seq++;
             } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
                 date = Date.parse(value(line));
@@ -233,6 +236,8 @@ class LiveWindow {
         this.targetDuration = 0;
         this.source = null;
         this.ended = false;
+        this.earlySequence = null;
+        this.pendingBoundary = false;
     }
 
     forgetHints(source) {
@@ -276,9 +281,17 @@ class LiveWindow {
             }
             const previous = this.window[this.window.length - 1];
             const segmentSource = segment.source ?? source;
-            const boundary = gap || !!previous && (segment.discontinuity ||
+            let boundary = this.pendingBoundary || gap || !!previous && (segment.discontinuity ||
                 (previous.source !== segmentSource && (segment.source != null || !sameMedia)) ||
                 !sameResource(previous.segment.map, segment.map));
+            // hls.js compares discontinuity counters for every overlapping
+            // sequence. A switch cannot retroactively split a listed segment.
+            this.pendingBoundary = false;
+            if (this.earlySequence === number && boundary && !gap) {
+                this.pendingBoundary = true;
+                boundary = false;
+            }
+            if (this.earlySequence !== null && this.earlySequence <= number) this.earlySequence = null;
             this.window.push({ sequence: number, segment, source: segmentSource, date: this.nextDate, discontinuity: boundary });
             if (this.nextDate >= 0) this.nextDate += Math.round(segment.duration * 1000);
             this.seconds += segment.duration;
@@ -293,15 +306,37 @@ class LiveWindow {
         this.source = source;
         this.ended = playlist.ended;
         this.hints = playlist.hints;
+        this.prefetchBoundary = playlist.prefetchBoundary;
         for (const number of this.emittedHints.keys()) {
             if (number <= this.lastLive) this.emittedHints.delete(number);
         }
         return true;
     }
 
-    render(withHints, targetLatency) {
+    // Twitch's first hint is being encoded now. The second is in the
+    // future. Require an uninterrupted run of regular live video and both
+    // consecutive hints before asking a whole-segment player to load early.
+    inProgress() {
+        const last = this.window.at(-1);
+        const previous = this.window.at(-2);
+        const [hint, next] = this.hints;
+        if (!previous || this.ended || this.prefetchBoundary || this.pendingBoundary ||
+            last.discontinuity || previous.source !== last.source ||
+            !previous.segment.verifiedLive || !last.segment.verifiedLive ||
+            last.segment.duration > 2.1 || last.segment.duration < 0.9 ||
+            Math.abs(previous.segment.duration - last.segment.duration) > 0.1 ||
+            hint?.liveSequence !== last.sequence + 1 || next?.liveSequence !== last.sequence + 2 ||
+            !sameResource(hint.map, last.segment.map) || !sameResource(next.map, hint.map) ||
+            sameResource(hint.uri, last.segment.uri) || sameResource(hint.uri, next.uri) ||
+            new URL(hint.uri).origin !== new URL(last.segment.uri).origin) return null;
+        return { ...hint, duration: last.segment.duration };
+    }
+
+    render(withHints, targetLatency, early = null) {
         const first = this.window[0];
         if (!first) return null;
+        const last = this.window.at(-1);
+        if (early) this.earlySequence = early.liveSequence;
         const version = this.window.some(item => item.segment.map) ? Math.max(6, this.version) : this.version;
         const lines = ['#EXTM3U', '#EXT-X-VERSION:' + version, '#EXT-X-TARGETDURATION:' + this.targetDuration,
             '#EXT-X-MEDIA-SEQUENCE:' + first.sequence, '#EXT-X-DISCONTINUITY-SEQUENCE:' + this.discontinuities];
@@ -309,7 +344,7 @@ class LiveWindow {
             targetLatency < STARTUP_BUFFER) {
             const lastDuration = this.window.at(-1).segment.duration;
             // Only sub-segment targets need another whole segment for cold starts.
-            const withReserve = targetLatency < lastDuration - SEGMENT_DURATION_MARGIN
+            const withReserve = !early && targetLatency < lastDuration - SEGMENT_DURATION_MARGIN
                 ? STARTUP_BUFFER + lastDuration : STARTUP_BUFFER;
             let depth = 0;
             for (let i = this.window.length - 1; i >= 0; i--) {
@@ -319,7 +354,9 @@ class LiveWindow {
             }
             if (depth >= STARTUP_BUFFER) {
                 const offset = depth >= withReserve ? Number(withReserve.toFixed(3)) : STARTUP_BUFFER;
-                lines.push('#EXT-X-START:TIME-OFFSET=-' + offset + ',PRECISE=NO');
+                // START is relative to the declared end. Only count finished
+                // segments towards the player's three-second startup gate.
+                lines.push('#EXT-X-START:TIME-OFFSET=-' + Number((offset + (early?.duration ?? 0)).toFixed(3)) + ',PRECISE=NO');
             }
         }
         let lastMap = null;
@@ -331,8 +368,12 @@ class LiveWindow {
             if (item.date >= 0) lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(item.date).toISOString());
             lines.push('#EXTINF:' + item.segment.duration + ',live', item.segment.uri);
         }
-        const last = this.window[this.window.length - 1];
-        if (withHints && !this.ended) {
+        if (early) {
+            // Keep the confirmed sequence separate for freshness, clock checks
+            // and ad recovery. Do not advertise the second hint to another relay.
+            if (this.nextDate >= 0) lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(this.nextDate).toISOString());
+            lines.push('#EXTINF:' + early.duration + ',live', early.uri);
+        } else if (withHints && !this.ended) {
             for (let number = last.sequence + 1; number <= last.sequence + 2; number++) {
                 const hint = this.hints.find(hint => hint.liveSequence === number);
                 if (!hint || !sameResource(hint.map, last.segment.map)) break;

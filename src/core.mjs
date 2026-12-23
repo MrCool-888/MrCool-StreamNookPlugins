@@ -52,13 +52,15 @@ function compareEdge(a, b) {
 }
 
 class MediaLane {
-    constructor(session, target, readText, reportAds, { keepBackupsWarm = false, getTargetLatency, readPrefix } = {}) {
+    constructor(session, target, readText, reportAds, { keepBackupsWarm = false, getTargetLatency, readPrefix, loadEarly = false } = {}) {
         this.target = target;
         this.session = session;
         this.readText = readText;
         this.reportAds = reportAds;
         this.keepBackupsWarm = keepBackupsWarm;
         this.getTargetLatency = getTargetLatency;
+        this.loadEarly = loadEarly;
+        this.earlyDuration = 0;
         this.window = new LiveWindow();
         this.timeline = new Timeline(readPrefix, session.signal);
         this.handoff = 0;
@@ -190,6 +192,7 @@ class MediaLane {
     }
 
     async publish(sample) {
+        this.earlyDuration = 0;
         if (this.session.signal.aborted) return null;
         // Try a different clean profile in this same reload on a clock mismatch.
         for (let attempt = 0; sample && attempt < 2; attempt++) {
@@ -214,7 +217,11 @@ class MediaLane {
                 else if (!this.nextQualityCheck) this.nextQualityCheck = this.lastAdvanceAt + QUALITY_RECHECK_MS;
             } else this.nextQualityCheck = 0;
         }
-        return this.window.render(true, this.getTargetLatency?.());
+        const target = this.getTargetLatency?.();
+        const early = this.loadEarly && !sample.stitched && performance.now() - sample.at < SAMPLE_MAX_AGE
+            ? this.window.inProgress() : null;
+        this.earlyDuration = early?.duration ?? 0;
+        return this.window.render(true, target, early);
     }
 
     preferredBackup(candidates) {

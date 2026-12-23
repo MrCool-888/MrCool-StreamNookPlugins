@@ -3,9 +3,7 @@
 // See NOTICE for upstream attribution.
 
 const MAX_SEQUENCE = Number.MAX_SAFE_INTEGER - 256;
-// StreamNook's whole-segment player starts once 3s are buffered, then seeks
-// forward to the selected live target. At a 1s gap it would otherwise start
-// fetching the last segment on its own and wait for a new one to be published.
+// Cover the host's three-second gate plus hls.js's fragment lookup tolerance.
 const STARTUP_BUFFER = 3.5;
 const SEGMENT_DURATION_MARGIN = 0.15;
 const AD_RANGE = /stitched-ad|twitch-stitched|twitch-ad-quartile|X-TV-TWITCH-AD|SCTE35-OUT|AMAZON-AD/i;
@@ -342,21 +340,17 @@ class LiveWindow {
             '#EXT-X-MEDIA-SEQUENCE:' + first.sequence, '#EXT-X-DISCONTINUITY-SEQUENCE:' + this.discontinuities];
         if (withHints && !this.ended && Number.isFinite(targetLatency) && targetLatency > 0 &&
             targetLatency < STARTUP_BUFFER) {
-            const lastDuration = this.window.at(-1).segment.duration;
-            // Only sub-segment targets need another whole segment for cold starts.
-            const withReserve = !early && targetLatency < lastDuration - SEGMENT_DURATION_MARGIN
-                ? STARTUP_BUFFER + lastDuration : STARTUP_BUFFER;
-            let depth = 0;
+            // Include the in-progress segment in the start offset. The host
+            // waits for three downloaded seconds before playing. Starting a
+            // segment farther back would open that gate on stale video.
+            let depth = early?.duration ?? 0;
             for (let i = this.window.length - 1; i >= 0; i--) {
                 const item = this.window[i];
                 depth += item.segment.duration;
-                if (depth >= withReserve || item.discontinuity) break;
+                if (depth >= STARTUP_BUFFER || item.discontinuity) break;
             }
             if (depth >= STARTUP_BUFFER) {
-                const offset = depth >= withReserve ? Number(withReserve.toFixed(3)) : STARTUP_BUFFER;
-                // START is relative to the declared end. Only count finished
-                // segments towards the player's three-second startup gate.
-                lines.push('#EXT-X-START:TIME-OFFSET=-' + Number((offset + (early?.duration ?? 0)).toFixed(3)) + ',PRECISE=NO');
+                lines.push('#EXT-X-START:TIME-OFFSET=-' + STARTUP_BUFFER + ',PRECISE=NO');
             }
         }
         let lastMap = null;

@@ -7,14 +7,8 @@ const INITIAL_TARGET_SECONDS = 1;
 const STATUS_TIMEOUT_MS = 8000;
 const TOGGLE_LABEL = 'Show ad status';
 const PLAYER_CONTAINER = '.video-player-container';
-const STARTUP_SETTLE_MS = 600;
-const STARTUP_WINDOW_MS = 7000;
-const MIN_STARTUP_JUMP_SECS = 0.75;
-const MIN_FORWARD_BUFFER_SECS = 2;
-const FIRST_PLAY_BUFFER_SECS = 3.5;
-const INITIAL_MARGIN_SECS = 0.35;
-const REFILL_MARGIN_SECS = 0.2;
-const DRIFT_COOLDOWN_MS = 15000;
+const EARLY_MARGIN_SECS = 0.1;
+const PUBLISHED_RESERVE_SECS = 2.2;
 const INITIAL_SEEK_TOLERANCE_SECS = 0.25;
 const LEGACY_TITLE = 'Ad-free via plugin';
 const LEGACY_DETAIL = 'An installed plugin resolved this stream through CleanFeed.';
@@ -194,246 +188,77 @@ function mountBadge(isBlocking) {
     };
 }
 
-export function mountStartupCatchup(isServing, getTarget, log = () => {}, getEarlyDuration = () => 0) {
+export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDuration = () => 0) {
     const sources = new WeakMap();
     const playerSelector = PLAYER_CONTAINER + ' video';
     const mediaPrototype = globalThis.HTMLMediaElement?.prototype;
     // StreamNook exposes the buffered end as duration for the live seek bar.
     const nativeDuration = mediaPrototype && Object.getOwnPropertyDescriptor(mediaPrototype, 'duration')?.get;
     const isLive = video => (nativeDuration ? nativeDuration.call(video) : video.duration) === Infinity;
-    let startup;
 
     function sourceFor(video) {
         const id = video?.currentSrc;
         if (!id || video !== document.querySelector(playerSelector)) return;
         let source = sources.get(video);
         if (source?.id !== id) {
-            source = { id, started: false, manual: false, reserveEnd: null, pendingSeek: null, pendingCatchup: false };
+            source = { id, done: false };
             sources.set(video, source);
         }
         return source;
     }
 
-    function preserveInitialBuffer(video) {
-        if (!isServing() || video?.paused !== false || !isLive(video) || video.played.length) return;
-        const source = sourceFor(video);
-        if (!source || source.started || source.manual || source.reserveEnd !== null) return;
-        const target = getTarget();
-        if (!Number.isFinite(target) || target <= 0 || target >= FIRST_PLAY_BUFFER_SECS) return;
+    function stop({ target }) {
+        const source = sourceFor(target);
+        if (source) source.done = true;
+    }
 
+    function prepare({ target: video }) {
+        const source = sourceFor(video);
+        if (!source || source.done) return;
+        source.done = true;
+        if (!isServing() || video.paused || video.played.length || !isLive(video)) return;
+        const target = getTarget();
+        if (!Number.isFinite(target) || target <= 0) return;
         const buffer = video.buffered;
         const last = buffer.length - 1;
         if (last < 0) return;
         const end = buffer.end(last);
-        // StreamNook's whole-segment startup gate seeks to the buffered end
-        // minus the target. Before any frame plays, keep part of the first
-        // segment as well so the very first refill can arrive in time.
-        if (Math.abs(end - video.currentTime - target) > INITIAL_SEEK_TOLERANCE_SECS) return;
+        const ahead = end - video.currentTime;
         const early = getEarlyDuration();
-        const reserve = early ? early + INITIAL_MARGIN_SECS : FIRST_PLAY_BUFFER_SECS;
-        const position = Math.max(buffer.start(last) + 0.05, end - reserve);
-        if (video.currentTime - position < (early ? 0.25 : MIN_STARTUP_JUMP_SECS)) return;
-
-        source.pendingSeek = position;
-        source.seekAt = performance.now();
-        try { video.currentTime = position; }
-        catch {
-            source.pendingSeek = null;
-            source.manual = true;
-            log('Could not preserve the first playback buffer');
-            return;
-        }
-        if (!video.seeking && Math.abs(video.currentTime - position) > INITIAL_SEEK_TOLERANCE_SECS) {
-            source.pendingSeek = null;
-            source.manual = true;
-            return;
-        }
-        source.reserveEnd = end;
-        log(`Kept ${(end - position).toFixed(2)}s of video buffered for first playback`);
-    }
-
-    function arm(video, firstPlaying = false) {
-        const source = sourceFor(video);
-        if (!source || source.started || source.manual || video.paused) return;
-
-        // The UI module can receive its first status after the first playing
-        // event. Include that case without treating a later resume as startup.
-        let played = 0;
-        for (let i = 0; i < video.played.length; i++) {
-            played += video.played.end(i) - video.played.start(i);
-        }
-        if (!firstPlaying && played <= 0) return;
-        source.started = true;
-        if (played > 2) return;
-        const now = performance.now();
-        startup = { video, source, startedAt: now, readyAt: now };
-        const buffer = video.buffered;
-        source.lastEnd = buffer.length ? buffer.end(buffer.length - 1) : 0;
-        if (isServing() && isLive(video) && buffer.length) {
-            log(`Live playback started with ${(buffer.end(buffer.length - 1) - video.currentTime).toFixed(2)}s buffered ahead`);
-        }
-    }
-
-    function catchUp(refilled = false) {
-        if (!startup) return;
-        const { video, source, startedAt, readyAt } = startup;
-        const now = performance.now();
-        if (now - startedAt > STARTUP_WINDOW_MS || !video.isConnected || video.currentSrc !== source.id ||
-            video.paused || video.ended || video !== document.querySelector(playerSelector)) {
-            startup = null;
-            return;
-        }
-        if (source.pendingSeek !== null && now - source.seekAt >= 2500) {
-            if (source.pendingCatchup) startup = null;
-            source.pendingCatchup = false;
-            source.pendingSeek = null;
-            return;
-        }
-        if (source.pendingSeek !== null || readyAt === null || now - readyAt < STARTUP_SETTLE_MS || video.seeking || !isServing() ||
-            !isLive(video) || video.readyState < 3) return;
-        const target = getTarget();
-        if (!Number.isFinite(target) || target <= 0) return;
-
-        const buffer = video.buffered;
-        const last = buffer.length - 1;
-        if (last < 0 || video.currentTime < buffer.start(last)) return;
-        const end = buffer.end(last);
-        // Keep the initial headroom until playback has received another append.
-        if (source.reserveEnd !== null && end - source.reserveEnd < MIN_STARTUP_JUMP_SECS) return;
-        // Once the first refill has landed, use the actual downloaded edge.
-        // StreamNook can report the same end for seekable and buffered indefinitely.
-        const early = getEarlyDuration();
-        // On an early download, the end of the newest append is close to
-        // live only at delivery. Waiting half a segment after that append
-        // adds the same half segment to the lasting playback delay.
-        if (early && !refilled) return;
-        const reserve = early ? early + REFILL_MARGIN_SECS : MIN_FORWARD_BUFFER_SECS;
+        const reserve = early ? early + EARLY_MARGIN_SECS : PUBLISHED_RESERVE_SECS;
         const position = end - Math.max(target, reserve);
-        if (Number.isFinite(position) && position >= video.currentTime + (early ? 0.4 : MIN_STARTUP_JUMP_SECS)) {
-            const advance = position - video.currentTime;
-            source.pendingSeek = position;
-            source.pendingCatchup = true;
-            source.seekAt = now;
-            try { video.currentTime = position; }
-            catch {
-                source.pendingSeek = null;
-                source.pendingCatchup = false;
-                startup = null;
-                return;
-            }
-            if (!video.seeking && Math.abs(video.currentTime - position) > INITIAL_SEEK_TOLERANCE_SECS) {
-                source.pendingSeek = null;
-                source.pendingCatchup = false;
-                startup = null;
-                return;
-            }
-            log(`Caught up ${advance.toFixed(2)}s after playback settled, with ${(end - position).toFixed(2)}s buffered ahead`);
-        }
+        // Only adjust the host's automatic initial placement, before playback.
+        // Leave user-selected positions and the host's larger cushions alone.
+        if (position <= buffer.start(last) || Math.abs(ahead - target) > INITIAL_SEEK_TOLERANCE_SECS ||
+            video.currentTime - position < 0.05) return;
+        try { video.currentTime = position; }
+        catch { log('Could not set the initial live buffer'); }
     }
 
-    function cancel({ target }) {
-        if (startup?.video === target) startup = null;
-        const source = sources.get(target);
-        if (source) {
-            if (source.started) source.manual = true;
-            source.waitingAt = undefined;
-            source.pendingSeek = null;
-            source.pendingCatchup = false;
-        }
-    }
-    function tick({ target }) {
-        const source = sources.get(target);
-        const early = getEarlyDuration();
-        let refilled = false;
-        if (source?.started && !source.manual && !target.paused && !target.seeking &&
-            !target.ended && target.currentSrc === source.id && target.buffered.length && isServing() && isLive(target)) {
-            const end = target.buffered.end(target.buffered.length - 1);
-            const now = performance.now();
-            // Compare buffer peaks only at refills, never the low point between
-            // two appends. Require two excess peaks and avoid repeated seeking.
-            if (end > source.lastEnd + 0.5) {
-                refilled = true;
-                source.lastEnd = end;
-                const gap = getTarget();
-                const excess = end - target.currentTime - Math.max(gap, early + REFILL_MARGIN_SECS);
-                const behind = early > 0 && Number.isFinite(gap) && gap > 0 && excess >= 1 && target.readyState >= 3 &&
-                    source.pendingSeek === null && now - (source.seekAt ?? -Infinity) >= DRIFT_COOLDOWN_MS;
-                if (behind && source.behind && !startup) {
-                    startup = { video: target, source, startedAt: now, readyAt: now - STARTUP_SETTLE_MS };
-                }
-                source.behind = behind;
-            }
-        }
-        if (startup?.video === target) catchUp(refilled);
-    }
-    function onSeek({ target }) {
-        const source = sourceFor(target);
-        if (source && source.pendingSeek !== null &&
-            Math.abs(target.currentTime - source.pendingSeek) <= INITIAL_SEEK_TOLERANCE_SECS) return;
-        cancel({ target });
-        preserveInitialBuffer(target);
-    }
     function onUserInput(event) {
         if (!event.isTrusted || (event.type === 'pointerdown' && !event.target?.closest?.(PLAYER_CONTAINER)) ||
             (event.type === 'keydown' && event.target?.closest?.('input,textarea,[contenteditable="true"]'))) return;
-        const video = document.querySelector(playerSelector);
-        const source = sourceFor(video);
-        if (source) source.manual = true;
-        cancel({ target: video });
+        stop({ target: document.querySelector(playerSelector) });
     }
     const listeners = {
-        play: ({ target }) => preserveInitialBuffer(target),
-        playing: ({ target }) => {
-            const source = sourceFor(target);
-            const now = performance.now();
-            if (source && !source.manual && now - source.waitingAt >= 1000 && isServing() && !target.paused) {
-                // A real rebuffer can leave multiple downloaded segments behind
-                // live. Allow one correction after playback has settled again.
-                startup = { video: target, source, startedAt: now, readyAt: now };
-            } else if (startup?.video === target && startup.source.id === target.currentSrc && startup.readyAt === null) {
-                startup.readyAt = now;
-            } else {
-                arm(target, true);
-            }
-            if (source) source.waitingAt = undefined;
-            tick({ target });
+        play: prepare,
+        playing: event => {
+            const video = event.target;
+            const source = sourceFor(video);
+            if (!source || source.started) return;
+            source.done = true;
+            source.started = true;
+            if (!isServing() || !isLive(video) || !video.buffered.length) return;
+            const ahead = video.buffered.end(video.buffered.length - 1) - video.currentTime;
+            log('Live playback started with ' + ahead.toFixed(2) + 's buffered ahead');
         },
-        waiting: ({ target }) => {
-            if (startup?.video === target) startup.readyAt = null;
-            const source = sources.get(target);
-            if (source?.started && source.id === target.currentSrc && !source.manual && !target.paused &&
-                !target.seeking && source.pendingSeek === null && isServing() && isLive(target)) {
-                source.waitingAt ??= performance.now();
-            }
-        },
-        timeupdate: tick,
-        progress: tick,
-        pause: cancel,
-        seeking: onSeek,
-        seeked: ({ target }) => {
-            const source = sources.get(target);
-            if (source && source.pendingSeek !== null) {
-                source.pendingSeek = null;
-                if (startup?.video === target && startup.source === source) {
-                    if (target.readyState < 3) startup.readyAt = null;
-                    else if (source.pendingCatchup) startup = null;
-                }
-                source.pendingCatchup = false;
-            }
-        },
+        pause: stop,
         pointerdown: onUserInput,
         keydown: onUserInput,
-        emptied: cancel,
     };
     for (const [event, handler] of Object.entries(listeners)) document.addEventListener(event, handler, true);
     return {
-        refresh() {
-            if (!isServing()) return;
-            arm(document.querySelector(playerSelector));
-            catchUp();
-        },
         dispose() {
-            startup = null;
             for (const [event, handler] of Object.entries(listeners)) document.removeEventListener(event, handler, true);
         },
     };
@@ -479,7 +304,7 @@ export function activate(api) {
     const isServing = () => state.serving && state.provider === api.pluginId && state.runtime === 'on';
     const notice = mountResolutionNotice(isServing);
     const stalled = monitorHandoff();
-    const startup = mountStartupCatchup(isServing, () => startupTarget, message => {
+    const startup = mountLiveStart(isServing, () => startupTarget, message => {
         if (startupDiagnostics) {
             void window.__TAURI_INTERNALS__.invoke('log_frontend_diag', { message: '[CleanFeed] ' + message }).catch(() => {});
         }
@@ -487,7 +312,6 @@ export function activate(api) {
     const latency = watchPlayerLatency(api, (target, startsAtLive, diagnostics) => {
         startupTarget = startsAtLive ? target : null;
         startupDiagnostics = diagnostics;
-        startup.refresh();
         if (state.runtime !== 'on') return;
         return window.__TAURI_INTERNALS__.invoke('plugins_invoke_action', {
             action: 'cleanfeed.set-target-latency', args: { seconds: target },
@@ -500,7 +324,6 @@ export function activate(api) {
         state = { ...state, ...changes };
         if (wasServing !== isServing()) {
             notice.refresh();
-            startup.refresh();
         }
         for (const refresh of subscribers) refresh();
     }

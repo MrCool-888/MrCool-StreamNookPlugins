@@ -435,7 +435,7 @@ test('Windows opens just the in-progress segment while the confirmed edge stays 
     const first = await load();
     assert.match(first, /#EXTINF:2,live\n[^\n]+\/103\.ts/);
     assert.doesNotMatch(first, /104\.ts|PREFETCH/);
-    assert.match(first, /TIME-OFFSET=-5\.5,PRECISE=NO/, 'two finished segments can still fill the startup gate');
+    assert.match(first, /TIME-OFFSET=-3\.5,PRECISE=NO/, 'the gate includes the newest segment, without a full segment of extra history');
     assert.equal(updates.at(-1).earlyDuration, 2);
     assert.equal(await load(), first);
     const tile = await resolve('tile');
@@ -480,6 +480,46 @@ test('early loading skips discontinuities, abnormal durations and changed maps',
     }
 });
 
+test('the Windows spare warms in parallel, refreshes periodically and is ready on a break', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    let spareReads = 0;
+    const feeds = { main: media(100, 102), 'site-ps4': media(100, 102, { path: 'spare' }) };
+    const { load, resolve } = await relay(t, feeds, undefined, undefined, {
+        readText: async url => {
+            const key = new URL(url).pathname.slice(1, -5);
+            if (key === 'site-ps4') spareReads++;
+            return { url, text: feeds[key] ?? AD };
+        },
+    });
+    assert.match(await load(), /live\/102\.ts/);
+    assert.equal(spareReads, 1);
+    now += 2100;
+    feeds.main = media(101, 103);
+    await load();
+    const tile = await resolve('tile');
+    await tile.load();
+    assert.equal(spareReads, 1, 'no spare poll on ordinary reloads or tiles');
+    now = 30000;
+    feeds.main = media(102, 104);
+    feeds['site-ps4'] = media(103, 105, { path: 'spare' });
+    await load();
+    assert.equal(spareReads, 2);
+    now += 300;
+    feeds.main = AD;
+    const result = await load();
+    assert.match(result, /spare\/105\.ts/);
+    assert.doesNotMatch(result, /Amazon|adsquared/);
+});
+
+test('a pending spare cannot delay or replace the clean startup playlist', { timeout: 2000 }, async t => {
+    const pending = Promise.withResolvers();
+    t.after(() => pending.resolve(AD));
+    const { load } = await relay(t, { main: media(100, 102), 'site-ps4': pending.promise });
+    const first = await Promise.race([load(), delay(800, 'timed out', { ref: false })]);
+    assert.match(first, /live\/102\.ts/);
+});
+
 test('a tight solo target starts with enough published video to clear StreamNook’s buffer gate', async t => {
     let now = 0;
     let target = 2;
@@ -521,7 +561,7 @@ test('the first Windows playlist request reuses the media fetch started during r
     const first = load();
     pending.resolve(media(100, 102));
     const playlist = await first;
-    assert.match(playlist, /^#EXT-X-START:TIME-OFFSET=-5\.5,PRECISE=NO$/m);
+    assert.match(playlist, /^#EXT-X-START:TIME-OFFSET=-3\.5,PRECISE=NO$/m);
     assert.match(playlist, /live\/102\.ts/);
     assert.equal(requests, 1, 'the first request shares the prepared media');
 });
@@ -567,7 +607,8 @@ test('a low-resolution backup gives way to recovered source quality without a ne
     let now = 0;
     t.mock.method(performance, 'now', () => now);
     const low = edge => media(edge - 2, edge, { path: 'low' });
-    const feeds = { main: AD, embed: low(102), 'site-ps4': AD };
+    // Exercise background quality recovery on a profile outside the warm set.
+    const feeds = { main: AD, embed: low(102), 'site-android': AD };
     const { load } = await relay(t, feeds, undefined, undefined, {
         loadMaster: async (_channel, context) => context in feeds
             ? readMaster(context === 'embed' ? master(context).replace('1920x1080', '320x180') : master(context)) : null,
@@ -575,7 +616,7 @@ test('a low-resolution backup gives way to recovered source quality without a ne
     assert.match(await load(), /low\/102\.ts/);
     now = 5100;
     feeds.embed = low(104);
-    feeds['site-ps4'] = media(102, 105, { path: 'source' });
+    feeds['site-android'] = media(102, 105, { path: 'source' });
     assert.match(await load(), /low\/104\.ts/);
     await delay(0);
     now += 500;
@@ -934,9 +975,9 @@ test('StreamNook 8.11 shows the lifecycle panel and brands its shield card only 
     assert.equal(heading(), 'Ad-free via CleanFeed');
     assert.equal(detail.firstChild.data, 'Ads are blocked on this stream.');
     assert.equal(turbo.firstChild.data, 'Ad-free via Twitch Turbo');
-    now += 600;
-    playerEvents.get('timeupdate')({ target: video });
-    assert.equal(video.currentTime, 27, 'the selected plugin catches up once after a live start');
+    playerEvents.get('playing')({ target: video });
+    assert.equal(playerEvents.has('timeupdate'), false);
+    assert.equal(video.currentTime, 24, 'a late status leaves playback in place');
 
     status(false);
     assert.equal(heading(), 'Ad-free');
@@ -950,11 +991,11 @@ test('StreamNook 8.11 shows the lifecycle panel and brands its shield card only 
     assert.equal(label(), 'Another playback integration is selected');
     assert.equal(heading(), 'Ad-free');
     video.currentSrc = 'player-b';
-    video.currentTime = 24;
+    video.currentTime = 27;
+    video.played = { length: 0 };
+    playerEvents.get('play')({ target: video });
     playerEvents.get('playing')({ target: video });
-    now += 600;
-    playerEvents.get('timeupdate')({ target: video });
-    assert.equal(video.currentTime, 24, 'catch-up is inactive under another provider');
+    assert.equal(video.currentTime, 27, 'startup placement is inactive under another provider');
     await setRuntime('retrying', null);
     assert.equal(label(), 'Restarting');
     await setRuntime('off');
@@ -1048,5 +1089,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.1', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.2', hooks: [] }, {}, null, null]);
 });

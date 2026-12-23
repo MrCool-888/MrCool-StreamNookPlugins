@@ -16,6 +16,7 @@ const EDGE_RECHECK_TIMEOUT = 250;
 const PROFILE_GRACE = 30;
 const SAME_EDGE_MS = 250;
 const SITE_CHECK_INTERVAL = 2000;
+const SPARE_REFRESH_MS = 30000;
 const AD_EVIDENCE_MAX_AGE = 6000;
 const QUALITY_RECHECK_MS = 5000;
 
@@ -66,7 +67,8 @@ class MediaLane {
         this.handoff = 0;
         this.feeds = new Map(['main', ...BACKUPS.filter(context => context !== session.primaryContext)]
             .map(context => [context, { context, attemptAt: -Infinity, adSeenAt: -Infinity, sample: null, pending: null }]));
-        this.standbys = STANDBYS.map(context => this.feeds.get(context)).filter(Boolean);
+        const standbys = loadEarly ? [...STANDBYS, 'site-ps4'] : STANDBYS;
+        this.standbys = standbys.map(context => this.feeds.get(context)).filter(Boolean);
         this.preferred = null;
         this.nextQualityCheck = 0;
         this.lastAdvanceAt = -Infinity;
@@ -361,6 +363,7 @@ class MediaLane {
 
     async update(checkSite) {
         if (this.keepBackupsWarm) return this.updateMobile();
+        if (checkSite) this.warmSpare();
         const mainFeed = this.feeds.get('main');
         const prepared = mainFeed.sample;
         const main = this.refresh(mainFeed);
@@ -421,7 +424,18 @@ class MediaLane {
         return this.publish(backup ?? (this.usable(active, performance.now()) ? active : null));
     }
 
+    // As in AdParry, read the spare media playlist before an ad starts.
+    // A master lookup alone does not open the playback session. Never hold
+    // up the primary or schedule background work after the player stops.
+    warmSpare() {
+        const spare = this.feeds.get('site-ps4');
+        if (this.loadEarly && spare && this.window.source !== spare.context) {
+            void this.refresh(spare, SPARE_REFRESH_MS).catch(() => {});
+        }
+    }
+
     prime() {
+        this.warmSpare();
         return this.refresh(this.feeds.get('main'));
     }
 

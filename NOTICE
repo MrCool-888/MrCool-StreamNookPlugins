@@ -1,6 +1,12 @@
 StreamNook plugin adaptation
 ============================
 
+Version 2.1.2 independently implements the idea of maintaining a PlayStation
+backup with occasional media playlist reads, inspired by AdParry's worker hook:
+https://github.com/adparry/adparry/blob/main/extension/src/worker-hook.js
+Copyright (c) 2026 Grene98 and AdParry contributors (GPL-3.0).
+CleanFeed uses a single spare and does not delay the primary request.
+
 The v2.1.0 playback checks and recovery behavior were independently implemented
 with reference to PlugPlayStudio/twitch-adblock v2.1.1 (9e998b0):
 https://github.com/PlugPlayStudio/twitch-adblock/releases/tag/v2.1.1

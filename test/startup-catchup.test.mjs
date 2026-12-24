@@ -84,6 +84,112 @@ test('after a 1.5s stall, recover elapsed time without seeking or overshooting',
     assert.equal(s.video.playbackRate, 1);
 });
 
+test('a stall during a handoff counts once split delivery and sufficient buffer return', t => {
+    let now = 0, split = true;
+    t.mock.method(performance, 'now', () => now);
+    const s = setup(t, { isSplit: () => split, getEarlyDuration: () => 2,
+        getTarget: () => 1, video: { currentTime: 28, playbackRate: 1 } });
+    s.emit('play');
+    s.emit('playing');
+    now = 1000;
+    split = false;
+    s.video.readyState = 2;
+    s.emit('waiting');
+    now = 1500;
+    split = true;
+    s.video.readyState = 3;
+    s.video.buffered = ranges([[20, 29]]);
+    s.emit('playing');
+    assert.equal(s.video.playbackRate, 1, 'insufficient buffered video does not qualify');
+
+    s.video.buffered = ranges([[20, 31]]);
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1.055);
+    assert.equal(s.video.currentTime, 27.62, 'recovery never seeks');
+});
+
+test('temporarily switching to whole segments does not cancel an already measured stall', t => {
+    let now = 0, split = true;
+    t.mock.method(performance, 'now', () => now);
+    const s = setup(t, { isSplit: () => split, getEarlyDuration: () => 4.167,
+        getTarget: () => 1, video: { currentTime: 28, playbackRate: 1 } });
+    s.emit('play');
+    s.emit('playing');
+    s.video.readyState = 2;
+    s.emit('waiting');
+    now = 500;
+    split = false;
+    s.video.readyState = 3;
+    s.video.buffered = ranges([[20, 31]]);
+    s.emit('playing');
+    assert.equal(s.video.playbackRate, 1, 'whole segments need the reserve');
+    s.video.currentTime += 1;
+    now += 1000;
+    s.emit('timeupdate');
+    split = true;
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1.055);
+    assert.equal(s.video.currentTime, 28.62, 'recovery never seeks');
+});
+
+test('successive short stalls recover elapsed time without seeking', t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const s = setup(t, { isSplit: () => true, getEarlyDuration: () => 4.167,
+        getTarget: () => 1, video: { currentTime: 28, playbackRate: 1 } });
+    s.emit('play');
+    s.emit('playing');
+
+    for (let stall = 0; stall < 2; stall++) {
+        s.video.readyState = 2;
+        s.emit('waiting');
+        assert.equal(s.video.playbackRate, 1);
+        now += 500;
+        s.video.readyState = 3;
+        s.video.buffered = ranges([[20, 31]]);
+        s.emit('playing');
+        assert.equal(s.video.playbackRate, 1.055);
+        now += 1200;
+        s.video.currentTime += 1.2 * s.video.playbackRate;
+        s.emit('timeupdate');
+    }
+    assert.ok(Math.abs(s.video.currentTime - (27.62 + 2 * 1.2 * 1.055)) < 1e-9);
+    // After 10 seconds of catch-up one stall would be repaid, but two are not.
+    s.video.buffered = ranges([[20, 50]]);
+    now += 7600;
+    s.video.currentTime += 7.6 * s.video.playbackRate;
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1.055);
+    now += 7000;
+    s.video.currentTime += 7 * s.video.playbackRate;
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1);
+});
+
+for (const action of ['pause', 'seeking']) {
+    test('a two second host cushion does not recover after ' + action + ' before waiting', t => {
+        let now = 0;
+        t.mock.method(performance, 'now', () => now);
+        const s = setup(t, { isSplit: () => true, getEarlyDuration: () => 4.167,
+            getTarget: () => 2, video: { currentTime: 28, playbackRate: 1,
+                buffered: ranges([[20, 30]]), seekable: ranges([[20, 32]]) } });
+        s.emit('play');
+        assert.equal(s.video.currentTime, 28.62);
+        s.emit('playing');
+        if (action === 'pause') s.video.paused = true;
+        s.emit(action);
+        now = 2000;
+        s.video.paused = false;
+        s.video.seeking = false;
+        s.video.readyState = 3;
+        s.video.buffered = ranges([[20, 31]]);
+        s.emit('waiting');
+        s.emit('playing');
+        assert.equal(s.video.playbackRate, 1, action + ' before waiting cancels recovery');
+        assert.equal(s.video.currentTime, 28.62, 'recovery does not seek');
+    });
+}
+
 test('catch-up stops at gaps, yields to manual speed and never resumes after seeking', t => {
     const s = stalled(t);
     s.video.buffered = ranges([[24, 27.7], [29, 35]]);

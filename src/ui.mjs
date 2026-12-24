@@ -235,7 +235,7 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
 
     function waiting({ target: video }) {
         const source = sources.get(video);
-        if (!source?.followLive || video.seeking || video.paused || !isServing() || !isSplit() ||
+        if (!source?.followLive || video.seeking || video.paused || !isServing() ||
             source !== sourceFor(video) || document.hidden) return;
         if (recovery?.video === video) {
             releaseRate();
@@ -253,7 +253,7 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
         const { source, at, time, ownsRate } = recovery;
         const elapsed = (performance.now() - at) / 1000;
         const lost = elapsed - (video.currentTime - time);
-        if (source !== sourceFor(video) || !isServing() || !isSplit() || getTarget() !== source.target ||
+        if (source !== sourceFor(video) || !isServing() || getTarget() !== source.target ||
             video.paused || video.seeking || video.ended || document.hidden || !isLive(video) ||
             elapsed > 65 || (ownsRate ? video.playbackRate !== RECOVERY_RATE : video.playbackRate !== 1) ||
             (video.readyState >= 3 && lost < (ownsRate ? 0.12 : 0.25))) {
@@ -264,7 +264,9 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
         const b = video.buffered;
         const i = b.length - 1;
         const ahead = i >= 0 && b.start(i) <= video.currentTime ? b.end(i) - video.currentTime : 0;
-        if (video.readyState < 3 || ahead < 0.65) releaseRate();
+        // A handoff can temporarily withdraw early delivery. Preserve the
+        // measured delay but never drain the buffer during that transition.
+        if (!isSplit() || video.readyState < 3 || ahead < 0.65) releaseRate();
         else if (!ownsRate && ahead >= 1.75) {
             video.playbackRate = RECOVERY_RATE;
             recovery.ownsRate = true;

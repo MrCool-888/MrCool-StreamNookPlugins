@@ -455,15 +455,26 @@ class MediaLane {
         const now = performance.now();
         if (this.usable(primary, now)) {
             const tail = this.window.window.at(-1)?.segment;
-            // After a midroll, Twitch may list live video beside old ad
-            // markers for another playlist window. The recovered tail has
-            // no safe hints yet. Don't lose a segment by switching back early.
-            if (activeBackup && this.split && primary.context === 'main' &&
-                !primary.playlist.ended && primary.playlist.hints.length < 2) {
-                const current = await Promise.race([warming, wait(HANDOFF_BUDGET)]);
-                if (this.advances(current) && current.variant.uri === this.lastVariant &&
-                    fullQuality(current.variant, this.target) && current.playlist.hints.length >= 2 &&
-                    compareEdge(current, primary) >= 0) return this.publish(current);
+            // After an ad, the primary may confirm the same broadcast sequence
+            // a little earlier, but have no safe hints for another 30s. Its
+            // program dates can also shift across the ad discontinuity. Keep
+            // the full-quality split feed while it covers that same video.
+            if (activeBackup && this.split && primary.context === 'main' && !primary.playlist.ended &&
+                (primary.playlist.hints.length < 2 || primary.playlist.prefetchBoundary)) {
+                let current = await Promise.race([warming, wait(HANDOFF_BUDGET)]);
+                const continuous = sample => this.usable(sample, performance.now()) &&
+                    sample.variant.uri === this.lastVariant && fullQuality(sample.variant, this.target) &&
+                    !sample.playlist.ended && !sample.playlist.prefetchBoundary && sample.playlist.hints.length >= 2;
+                const inFlight = sample => sample.edge.liveSequence === this.window.lastLive &&
+                    this.window.earlySequence === primary.edge.liveSequence;
+                if (continuous(current) && inFlight(current)) {
+                    current = await recheck(current) ?? current;
+                }
+                if (continuous(current)) {
+                    const due = this.lastAdvanceAt + tail.duration * 1000 + EDGE_RECHECK_TIMEOUT;
+                    if (current.edge.liveSequence >= primary.edge.liveSequence ||
+                        (inFlight(current) && performance.now() < due)) return this.publish(current);
+                }
             }
             if (!tail || primary.edge.liveSequence !== tail.liveSequence || primary.playlist.ended) return this.publish(primary);
 

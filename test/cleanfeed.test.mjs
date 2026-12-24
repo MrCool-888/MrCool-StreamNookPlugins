@@ -600,6 +600,39 @@ test('a midroll between publications keeps a matching in-flight request through 
     assert.equal((await fetch(after.trim().split('\n').at(-1))).status, 404);
 });
 
+test('post-ad dates cannot displace early video, but a stale backup yields to the primary', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const live = edge => withFutureHint(media(edge - 2, edge), edge + 2);
+    const returning = edge => media(edge - 2, edge, { hints: false, signed: 'returned' })
+        .replace(/#EXT-X-PROGRAM-DATE-TIME:([^\n]+)/g, (_, date) =>
+            '#EXT-X-PROGRAM-DATE-TIME:' + new Date(Date.parse(date) + 235).toISOString());
+    const feeds = { main: live(100), embed: AD };
+    const updates = [];
+    const { load } = await relay(t, feeds, undefined, status => updates.push(status), {
+        getTargetLatency: () => 1,
+        readMedia: async function* () { yield Buffer.concat([packet(0), packet(81000)]); },
+    });
+    await load();
+    now += 2000;
+    feeds.main = AD;
+    feeds.embed = live(101);
+    const during = await load();
+    assert.match(during, /\/102\/1\.ts/);
+    assert.ok(updates.at(-1).handoff);
+    now += 1800;
+    feeds.main = returning(102);
+    assert.equal(await load(), during, 'one earlier confirmation must not drop an in-flight request');
+    now += 300;
+    feeds.embed = live(102);
+    assert.match(await load(), /\/103\/1\.ts/, 'the backup carries the same video despite the date shift');
+    assert.ok(updates.at(-1).handoff && updates.at(-1).split);
+    now += 2600;
+    feeds.main = returning(103);
+    await load();
+    assert.equal(updates.at(-1).handoff, undefined, 'do not keep an unchanging backup indefinitely');
+});
+
 test('a synchronized midroll replaces blocked public sessions without reopening the player', async t => {
     let now = 0;
     t.mock.method(performance, 'now', () => now);
@@ -1400,5 +1433,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.6', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.7', hooks: [] }, {}, null, null]);
 });

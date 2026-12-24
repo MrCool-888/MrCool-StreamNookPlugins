@@ -536,6 +536,81 @@ test('a midroll between publications keeps a matching in-flight request through 
     assert.equal((await fetch(after.trim().split('\n').at(-1))).status, 404);
 });
 
+test('a synchronized midroll replaces blocked public sessions without reopening the player', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const opens = new Map();
+    const feeds = { main: media(100, 102), embed1: media(100, 102), 'site-ps41': AD };
+    const { load } = await relay(t, feeds, undefined, undefined, {
+        loadMaster: async (_, context) => {
+            const count = (opens.get(context) ?? 0) + 1;
+            opens.set(context, count);
+            return readMaster(master(context + count));
+        },
+    });
+    await load();
+    assert.equal(opens.get('embed'), 1);
+    now += 2000;
+    feeds.main = feeds.embed1 = AD;
+    feeds.embed2 = media(101, 103, { signed: 'renewed' });
+    const next = await load();
+    assert.match(next, /103\.ts\?session=renewed/);
+    assert.doesNotMatch(next, /adsquared/);
+    assert.equal(opens.get('embed'), 2);
+    feeds.embed2 = AD;
+    for (let i = 0; i < 3; i++) {
+        now += 2000;
+        assert.doesNotMatch(await load(), /adsquared/);
+    }
+    assert.equal(opens.get('embed'), 2, 'repeated ad responses respect the renewal limit');
+    assert.equal(opens.get('site-ps4'), 2);
+    assert.equal(opens.get('site'), 1);
+    now += 16000;
+    feeds.embed3 = media(102, 104, { signed: 'recovered' });
+    assert.match(await load(), /104\.ts\?session=recovered/);
+});
+
+test('a renamed overlap must match a full cached prefix to preserve split delivery', async t => {
+    let now = 0, mismatch = false;
+    t.mock.method(performance, 'now', () => now);
+    const live = (edge, path) => withFutureHint(media(edge - 2, edge, { path }), edge + 2);
+    const feeds = { main: live(102, 'live'), embed: AD };
+    const prefix = Buffer.concat([packet(0), ...Array(350).fill(packet(0))]);
+    const { load } = await relay(t, feeds, undefined, undefined, {
+        getTargetLatency: () => 2,
+        readMedia: async function* (uri) {
+            const start = uri.includes('/104.ts') ? 180000 : 0;
+            const head = Buffer.from(prefix);
+            packet(start).copy(head);
+            yield Buffer.concat([head, packet(start + 81000)]);
+        },
+        readPrefix: async uri => {
+            const bytes = Buffer.from(prefix.subarray(0, 65536));
+            const sn = Number(new URL(uri).pathname.split('/').at(-1).split('.')[0]);
+            // Preserve valid segment clocks even when the final prefix byte differs.
+            if (sn === 104) packet(180000).copy(bytes);
+            if (sn === 105) packet(360000).copy(bytes);
+            if (mismatch) bytes[65535] ^= 1;
+            return bytes;
+        },
+    });
+    await load();
+    now += 2000;
+    feeds.main = live(103, 'live');
+    await load();
+    now += 2000;
+    feeds.main = AD;
+    feeds.embed = live(104, 'alternate');
+    const switched = await load();
+    assert.match(switched, /\/105\/1\.ts/);
+    assert.doesNotMatch(switched, /#EXT-X-DISCONTINUITY\n/);
+    now += 2000;
+    mismatch = true;
+    feeds.main = live(105, 'returned');
+    assert.doesNotMatch(await load(), /\/106\/1\.ts/);
+});
+
+
 test('cold startup reuses confirmed video and initialization bytes with a bounded direct fallback', async t => {
     let target = 2, now = 0;
     t.mock.method(performance, 'now', () => now);
@@ -1261,5 +1336,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.4', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.5', hooks: [] }, {}, null, null]);
 });

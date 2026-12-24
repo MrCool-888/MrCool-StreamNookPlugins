@@ -251,6 +251,25 @@ class LiveWindow {
             (!!last.segment.map === !!segment.map && Math.round(segment.duration) <= this.targetDuration));
     }
 
+    async verifyOverlap(playlist) {
+        const last = this.window.at(-1)?.segment;
+        if (!this.parts || !last?.verifiedLive || last.map || last.date < 0 || playlist.ads) return;
+        const overlap = playlist.segments.find(segment => segment.liveSequence === last.liveSequence);
+        if (!overlap?.verifiedLive || overlap.discontinuity || overlap.map || overlap.date !== last.date ||
+            overlap.duration !== last.duration) return;
+        // Separate Twitch sessions can rename identical video. Bind the proof
+        // to this exact segment so it can't outlive the overlap it verifies.
+        if (!sameResource(overlap.uri, last.uri)) {
+            if (!await this.parts.matchesPrefix(last.liveSequence, overlap.uri)) return;
+            playlist.verifiedOverlap = last;
+        }
+        if (playlist.segments.at(-1) !== overlap || playlist.ended || playlist.prefetchBoundary) return;
+        const entry = this.parts.entries.get(this.earlySequence);
+        const hint = this.inProgress(playlist.hints, false);
+        if (entry && hint && !sameResource(entry.uri, hint.uri) &&
+            await this.parts.matchesPrefix(hint.liveSequence, hint.uri)) playlist.verifiedHint = entry;
+    }
+
     accept(playlist, source) {
         if (!playlist.supported || playlist.ads || !playlist.segments.length ||
             playlist.segments.some(segment => segment.liveSequence === null)) return false;
@@ -259,7 +278,7 @@ class LiveWindow {
         if (last && (edge < last.sequence || (edge === last.sequence && this.source !== source))) return false;
         const overlap = last && playlist.segments.find(segment => segment.liveSequence === last.sequence);
         // Playback contexts sometimes name the same media with different signatures.
-        const sameMedia = overlap && sameResource(overlap.uri, last.segment.uri) &&
+        const sameMedia = overlap && (sameResource(overlap.uri, last.segment.uri) || playlist.verifiedOverlap === last.segment) &&
             sameResource(overlap.map, last.segment.map) && Math.abs(overlap.duration - last.segment.duration) < 0.02;
         this.version = Math.max(this.version, playlist.version);
         for (let segment of playlist.segments) {
@@ -345,10 +364,10 @@ class LiveWindow {
         const edge = playlist.segments.at(-1);
         const last = this.window.at(-1).segment;
         if (!edge?.verifiedLive || edge.discontinuity || edge.liveSequence !== this.lastLive ||
-            !sameResource(edge.uri, last.uri) || !sameResource(edge.map, last.map) ||
+            (!sameResource(edge.uri, last.uri) && playlist.verifiedOverlap !== last) || !sameResource(edge.map, last.map) ||
             Math.abs(edge.duration - last.duration) > 0.02) return false;
         const hint = this.inProgress(playlist.hints, false);
-        return !!hint && sameResource(entry.uri, hint.uri);
+        return !!hint && (sameResource(entry.uri, hint.uri) || playlist.verifiedHint === entry);
     }
 
     render(withHints, targetLatency, early = null) {

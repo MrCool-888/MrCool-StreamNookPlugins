@@ -17,6 +17,7 @@ const PROFILE_GRACE = 30;
 const SAME_EDGE_MS = 250;
 const SITE_CHECK_INTERVAL = 2000;
 const SPARE_REFRESH_MS = 30000;
+const MIDROLL_RENEW_MS = 15000;
 const AD_EVIDENCE_MAX_AGE = 6000;
 const QUALITY_RECHECK_MS = 5000;
 
@@ -137,6 +138,8 @@ class MediaLane {
                 return { context: feed.context, playlist, variant, segments, edge: segments.at(-1), at: performance.now() };
             }
             if (playlist.segments.some(segment => segment.liveSequence === null)) return null;
+            if (this.window.parts && feed.context !== this.window.source && fullQuality(variant, this.target) &&
+                (main || this.hasRecentAds())) await this.window.verifyOverlap(playlist);
             return { context: feed.context, playlist, variant, edge: playlist.segments.at(-1), at: performance.now() };
         } catch (error) {
             if (context !== 'host' && [401, 403, 404].includes(error.status)) this.session.invalidateMaster(context, master);
@@ -267,11 +270,30 @@ class MediaLane {
         return profiles.map(feed => feed.sample).filter(sample => this.advances(sample) && fullQuality(sample.variant, this.target));
     }
 
+    async requestBackup(feed) {
+        const sample = await this.refresh(feed, this.standbys.includes(feed) ? 200 : 1400);
+        // Warmed public sessions can enter the same midroll together. Twitch
+        // keeps returning HTTP 200 with ad media, so URL expiry alone won't
+        // rotate them. Reopen only blocked standbys, within the existing race.
+        if (!this.loadEarly || this.window.lastLive === null || !sample?.playlist.ads ||
+            !this.hasRecentAds() || !['embed', 'site-ps4'].includes(feed.context) ||
+            !this.session.renewBlocked(feed.context, sample.variant.uri)) return sample;
+        const replacement = await this.refresh(feed, 0);
+        // Keep independently verified live segments for stitching if both
+        // playback sessions carry ads or the new lookup fails.
+        if (sample.segments.length && (!replacement || (replacement.playlist.ads &&
+            (replacement.edge?.liveSequence ?? -1) < sample.edge.liveSequence))) {
+            if (feed.sample === replacement) feed.sample = sample;
+            return sample;
+        }
+        return replacement;
+    }
+
     async raceProfiles(feeds, budget) {
         if (!feeds.length || this.session.signal.aborted) return null;
         const playable = sample => this.advances(sample) || this.confirmsSplit(sample);
         const ready = () => this.preferredBackup(feeds.map(feed => feed.sample).filter(playable));
-        const requests = feeds.map(feed => this.refresh(feed, this.standbys.includes(feed) ? 200 : 1400));
+        const requests = feeds.map(feed => this.requestBackup(feed));
         const all = Promise.all(requests);
         const settle = () => Promise.race([all, wait(Math.min(PROFILE_GRACE, budget))]);
         if (ready()) {
@@ -520,6 +542,17 @@ class PlaybackSession {
             entry.master = null;
             entry.retryAfter = performance.now() + 1000;
         }
+    }
+
+    renewBlocked(context, variantUri) {
+        const entry = this.masters.get(context);
+        const now = performance.now();
+        if (this.signal.aborted || context === this.primaryContext || entry?.pending ||
+            !entry?.master?.variants.some(variant => variant.uri === variantUri) ||
+            now < entry.renewAfter) return false;
+        entry.renewAfter = now + MIDROLL_RENEW_MS;
+        entry.master = null;
+        return true;
     }
 }
 

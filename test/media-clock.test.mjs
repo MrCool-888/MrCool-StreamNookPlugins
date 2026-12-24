@@ -103,6 +103,32 @@ test('an interrupted tail retries the same sequence without moving its split', a
   assert.equal(await parts.read(17, 0), null);
 });
 
+test('a midroll can delay an outstanding tail until the next clean playlist confirms it', async () => {
+  const head = tsPacket(encodePts(0)), tail = tsPacket(encodePts(81000));
+  const extra = tsPacket(encodePts(130000));
+  const parts = new PartWindow('http://localhost/', new AbortController().signal, null, async function* (uri) {
+    yield Buffer.concat([head, tail]);
+    if (uri === 'confirmed') yield extra;
+  }, new Map());
+  const win = { window: [{ sequence: 1, segment: {} }] };
+  const segment = { liveSequence: 2, duration: 2 };
+  await parts.prepare(win, segment, true);
+  parts.visible = 2;
+  assert.deepEqual(await parts.read(2, 0), head);
+  parts.visible = 1;
+  let delivered = false;
+  const pending = parts.read(2, 1).then(data => { delivered = true; return data; });
+  assert.equal(await parts.read(2, 0), null, 'a hidden sequence cannot start a new download');
+  assert.equal(delivered, false);
+  parts.visible = 2;
+  parts.append([], 2, { ...segment, uri: 'confirmed' });
+  assert.deepEqual(await pending, Buffer.concat([tail, extra]));
+  parts.visible = 1;
+  const cancelled = parts.read(2, 1);
+  parts.release();
+  assert.equal(await cancelled, null);
+});
+
 test('one interrupted segment does not disable an established split feed', async () => {
   let requests = 0;
   const parts = new PartWindow('http://localhost/', new AbortController().signal, null, async function* () {

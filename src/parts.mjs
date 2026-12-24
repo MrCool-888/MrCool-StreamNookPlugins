@@ -170,6 +170,20 @@ export class PartWindow {
         return entry ? this.base + '/' + entry.sequence + '/init.mp4' : uri;
     }
 
+    async matchesPrefix(sn, uri) {
+        // Compare only already downloaded bytes against a bounded CDN range.
+        // A cache miss or an inconclusive response keeps the normal boundary.
+        const pieces = this.cache.get(this.entries.get(sn));
+        if (!pieces || !this.readPrefix || this.signal.aborted) return false;
+        const head = await pieces[0];
+        if (!head || head.length < 65536) return false;
+        try {
+            const signal = AbortSignal.any([this.signal, AbortSignal.timeout(250)]);
+            const prefix = await this.readPrefix(uri, signal);
+            return !signal.aborted && prefix.length === 65536 && head.subarray(0, 65536).equals(prefix);
+        } catch { return false; }
+    }
+
     load(entry, controller = new AbortController()) {
         const signal = AbortSignal.any([this.signal, controller.signal, AbortSignal.timeout(4000)]);
         const ready = Promise.withResolvers();
@@ -210,6 +224,7 @@ export class PartWindow {
         this.prepareWhole(window.window, hint, enabled);
         for (const [sn, entry] of this.entries) {
             if (sn < first) {
+                entry?.resume?.resolve();
                 if (entry) this.extra++;
                 this.cache.delete(entry);
                 this.entries.delete(sn);
@@ -233,7 +248,10 @@ export class PartWindow {
     }
 
     release() {
-        for (const entry of this.entries.values()) this.cache.delete(entry);
+        for (const entry of this.entries.values()) {
+            entry?.resume?.resolve();
+            this.cache.delete(entry);
+        }
         for (const entry of this.whole.values()) this.cache.delete(entry);
         for (const entry of this.maps.values()) this.cache.delete(entry);
         this.whole.clear();
@@ -241,18 +259,41 @@ export class PartWindow {
         this.entries.clear();
     }
 
+    waitForTail(entry) {
+        // The player can already have the first piece when a midroll
+        // withdraws the second. Wait one reload for clean confirmation.
+        // No bytes are released while the sequence is hidden.
+        if (!entry.resume) {
+            const pending = Promise.withResolvers();
+            entry.resume = pending;
+            const timer = setTimeout(pending.resolve, 1500);
+            pending.promise.then(() => clearTimeout(timer));
+        }
+        return entry.resume.promise;
+    }
+
     async read(sn, part) {
         const entry = this.entries.get(sn);
-        if (!entry || sn > this.visible || this.signal.aborted) return null;
+        if (!entry || this.signal.aborted) return null;
+        const visible = () => !this.signal.aborted && sn <= this.visible && this.entries.get(sn) === entry;
+        const canWait = part === 1 && entry.headServed;
+        if (canWait && sn > this.visible) await this.waitForTail(entry);
+        if (!visible()) return null;
+        const revision = entry.revision;
         const parts = this.cache.get(entry) ?? this.load(entry);
         let bytes = await parts[part];
+        if (canWait && sn > this.visible && !this.signal.aborted) await this.waitForTail(entry);
+        if (!visible()) return null;
+        if (entry.revision !== revision) bytes = null;
         // A broken connection after the first piece must not strand the
         // second. Retry once using the refreshed URL when already confirmed.
-        if (!bytes && !this.signal.aborted && sn <= this.visible) {
+        if (!bytes) {
             if (this.cache.get(entry) === parts) this.cache.delete(entry);
             bytes = await (this.cache.get(entry) ?? this.load(entry))[part];
         }
-        return !this.signal.aborted && sn <= this.visible ? bytes : null;
+        if (!visible()) return null;
+        if (part === 0 && bytes) entry.headServed = true;
+        return bytes;
     }
 
     append(lines, sn, segment) {
@@ -262,7 +303,15 @@ export class PartWindow {
         }
         const entry = this.entries.get(sn);
         if (!entry) return false;
+        if (entry.resume && entry.uri !== segment.uri) {
+            // A withdrawn request must resume from the replacement's clean
+            // URL when it differs. Never retain the old payload for a rewind.
+            entry.revision = (entry.revision ?? 0) + 1;
+            this.cache.delete(entry);
+        }
         entry.uri = segment.uri;
+        entry.resume?.resolve();
+        entry.resume = null;
         // A truncated confirmation at a stream boundary must not give
         // the already advertised tail a zero or negative duration.
         const duration = segment.duration > entry.seconds ? segment.duration : entry.duration;

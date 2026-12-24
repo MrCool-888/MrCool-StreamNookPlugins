@@ -16,7 +16,18 @@ export async function openMedia(uri, signal) {
     return response.body;
 }
 
-// Split on an existing movie fragment or the start of a video PES packet.
+async function wholeSegment(uri, signal, open) {
+    const chunks = [];
+    let size = 0;
+    for await (const bytes of await open(uri, signal)) {
+        size += bytes.length;
+        if (size > MAX_BYTES) fail();
+        chunks.push(bytes);
+    }
+    return size ? Buffer.concat(chunks, size) : null;
+}
+
+// Split on a movie fragment or a video PES starting with an access unit.
 // Never cut through an MP4 box, a transport packet or a video access unit.
 export class Boundary {
     constructor(init) {
@@ -42,6 +53,14 @@ export class Boundary {
                 if (!(data[i + 1] & 0x40)) continue;
                 const payload = i + 4 + (data[i + 3] & 0x20 ? 1 + data[i + 4] : 0);
                 if (payload + 14 > i + 188 || (data[payload + 3] & 0xf0) !== 0xe0) continue;
+                // Twitch can start a timestamped PES midway through a frame.
+                // hls.js flushes that incomplete frame at the end of a piece.
+                // Require an Annex B access unit delimiter (AVC or HEVC).
+                const start = payload + 9 + data[payload + 8];
+                if (start + 5 > i + 188 || data[start] || data[start + 1]) continue;
+                const marker = start + (data[start + 2] === 0 ? 3 : 2);
+                const nal = data[marker + 1];
+                if (data[marker] !== 1 || (nal !== 0x09 && nal !== 0x46)) continue;
                 timestamp = tsTimestamp(data.subarray(i, i + 188));
             }
             if (!Number.isFinite(timestamp)) continue;
@@ -92,7 +111,63 @@ export class PartWindow {
         this.open = open;
         this.cache = cache;
         this.entries = new Map();
+        this.whole = new Map();
+        this.maps = new Map();
         this.extra = 0;
+    }
+
+    remember(entry, value) {
+        if (this.cache.size >= CACHE_LIMIT) this.cache.delete(this.cache.keys().next().value);
+        this.cache.set(entry, value);
+        return value;
+    }
+
+    // A new WebView connection can take longer than the entire live buffer.
+    // Reuse the playlist connection for confirmed media on the tight path.
+    // Only the opening segment is fetched ahead of a player request.
+    prepareWhole(items, hint, enabled) {
+        const first = items[0].sequence;
+        for (const [sn, entry] of this.whole) {
+            if (sn >= first) continue;
+            this.cache.delete(entry);
+            this.whole.delete(sn);
+        }
+        for (const [uri, entry] of this.maps) {
+            if (items.some(item => item.segment.map === uri)) continue;
+            this.cache.delete(entry);
+            this.maps.delete(uri);
+        }
+        if (!enabled) return;
+        const last = items.at(-1);
+        this.start ??= last.sequence - (hint ? 0 : 1);
+        for (const { sequence, segment } of items) {
+            if (sequence < this.start || !segment.verifiedLive || this.entries.has(sequence) ||
+                this.whole.has(sequence) || segment.duration < 1.95 || segment.duration > 2.05) continue;
+            const entry = { uri: segment.uri };
+            this.whole.set(sequence, entry);
+            if (segment.map && !this.maps.has(segment.map)) {
+                this.maps.set(segment.map, { uri: segment.map, sequence });
+            }
+            if (sequence === this.start) this.fetchWhole(entry);
+        }
+    }
+
+    fetchWhole(entry) {
+        const signal = AbortSignal.any([this.signal, AbortSignal.timeout(PROBE_MS)]);
+        return this.remember(entry, wholeSegment(entry.uri, signal, this.open).catch(() => null));
+    }
+
+    async readWhole(sn, map) {
+        const entry = map ? [...this.maps.values()].find(item => item.sequence === sn) : this.whole.get(sn);
+        if (!entry || this.signal.aborted) return null;
+        const data = await (this.cache.get(entry) ?? this.fetchWhole(entry));
+        if (this.signal.aborted) return null;
+        return data ? { data } : { redirect: entry.uri };
+    }
+
+    mapUrl(uri) {
+        const entry = this.maps.get(uri);
+        return entry ? this.base + '/' + entry.sequence + '/init.mp4' : uri;
     }
 
     load(entry, controller = new AbortController()) {
@@ -104,14 +179,12 @@ export class PartWindow {
         })];
         // One shared budget across renditions and streams. Keep metadata
         // for older numbers so a rewind can refetch the same boundaries.
-        if (this.cache.size >= CACHE_LIMIT) this.cache.delete(this.cache.keys().next().value);
-        this.cache.set(entry, parts);
-        return parts;
+        return this.remember(entry, parts);
     }
 
-    async split(hint) {
+    async split(hint, established) {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), PROBE_MS);
+        const timer = setTimeout(() => controller.abort(), established ? 1800 : PROBE_MS);
         try {
             let init;
             if (hint.map) {
@@ -134,6 +207,7 @@ export class PartWindow {
 
     async prepare(window, hint, enabled) {
         const first = window.window[0].sequence;
+        this.prepareWhole(window.window, hint, enabled);
         for (const [sn, entry] of this.entries) {
             if (sn < first) {
                 if (entry) this.extra++;
@@ -148,8 +222,11 @@ export class PartWindow {
         if (!this.entries.has(sn)) {
             const eligible = enabled && hint.duration >= 1.95 && hint.duration <= 2.05 &&
                 performance.now() >= (this.retryAt ?? 0);
-            const entry = eligible ? await this.split(hint).catch(() => null) : null;
-            if (eligible && !entry) this.retryAt = performance.now() + 30000;
+            // A single slow segment during an ad transition shouldn't
+            // disable a working split stream for the rest of the break.
+            const established = !!this.entries.get(sn - 1);
+            const entry = eligible ? await this.split(hint, established).catch(() => null) : null;
+            if (eligible && !entry && !established) this.retryAt = performance.now() + 30000;
             this.entries.set(sn, entry);
         }
         return !!this.entries.get(sn);
@@ -157,6 +234,10 @@ export class PartWindow {
 
     release() {
         for (const entry of this.entries.values()) this.cache.delete(entry);
+        for (const entry of this.whole.values()) this.cache.delete(entry);
+        for (const entry of this.maps.values()) this.cache.delete(entry);
+        this.whole.clear();
+        this.maps.clear();
         this.entries.clear();
     }
 
@@ -175,6 +256,10 @@ export class PartWindow {
     }
 
     append(lines, sn, segment) {
+        if (this.whole.has(sn)) {
+            lines.push('#EXTINF:' + segment.duration + ',live', this.base + '/' + sn + '/whole.ts');
+            return true;
+        }
         const entry = this.entries.get(sn);
         if (!entry) return false;
         entry.uri = segment.uri;

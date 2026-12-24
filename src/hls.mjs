@@ -290,7 +290,12 @@ class LiveWindow {
                 boundary = false;
             }
             if (this.earlySequence !== null && this.earlySequence <= number) this.earlySequence = null;
-            this.window.push({ sequence: number, segment, source: segmentSource, date: this.nextDate, discontinuity: boundary });
+            // A preroll can begin just after playback starts. A clean backup
+            // that also confirms the previous live segment has a continuous
+            // run even when the two requests used different profile names.
+            const matchedOverlap = previous === last && sameMedia && overlap.verifiedLive;
+            this.window.push({ sequence: number, segment, source: segmentSource, date: this.nextDate,
+                discontinuity: boundary, matchedOverlap });
             if (this.nextDate >= 0) this.nextDate += Math.round(segment.duration * 1000);
             this.seconds += segment.duration;
             while (this.window.length > 1 && (this.window.length > 60 || this.seconds - this.window[0].segment.duration >= 30)) {
@@ -314,12 +319,12 @@ class LiveWindow {
     // Twitch's first hint is being encoded now. The second is in the
     // future. Require an uninterrupted run of regular live video and both
     // consecutive hints before asking a whole-segment player to load early.
-    inProgress() {
+    inProgress(hints = this.hints, boundary = this.prefetchBoundary) {
         const last = this.window.at(-1);
         const previous = this.window.at(-2);
-        const [hint, next] = this.hints;
-        if (!previous || this.ended || this.prefetchBoundary || this.pendingBoundary ||
-            last.discontinuity || previous.source !== last.source ||
+        const [hint, next] = hints;
+        if (!previous || this.ended || boundary || this.pendingBoundary ||
+            last.discontinuity || (previous.source !== last.source && !last.matchedOverlap) ||
             !previous.segment.verifiedLive || !last.segment.verifiedLive ||
             last.segment.duration > 2.1 || last.segment.duration < 0.9 ||
             Math.abs(previous.segment.duration - last.segment.duration) > 0.1 ||
@@ -328,6 +333,22 @@ class LiveWindow {
             sameResource(hint.uri, last.segment.uri) || sameResource(hint.uri, next.uri) ||
             new URL(hint.uri).origin !== new URL(last.segment.uri).origin) return null;
         return { ...hint, duration: last.segment.duration };
+    }
+
+    // An ad may replace the primary in between two segment publications.
+    // Keep an already requested piece available only if another clean feed
+    // independently lists the same confirmed video and in-flight resource.
+    confirmsSplit(playlist) {
+        const entry = this.parts?.entries.get(this.earlySequence);
+        if (!entry || this.parts.visible !== this.earlySequence || playlist.ads || playlist.ended ||
+            playlist.prefetchBoundary) return false;
+        const edge = playlist.segments.at(-1);
+        const last = this.window.at(-1).segment;
+        if (!edge?.verifiedLive || edge.discontinuity || edge.liveSequence !== this.lastLive ||
+            !sameResource(edge.uri, last.uri) || !sameResource(edge.map, last.map) ||
+            Math.abs(edge.duration - last.duration) > 0.02) return false;
+        const hint = this.inProgress(playlist.hints, false);
+        return !!hint && sameResource(entry.uri, hint.uri);
     }
 
     render(withHints, targetLatency, early = null) {
@@ -358,7 +379,9 @@ class LiveWindow {
         for (const item of this.window) {
             if (item.discontinuity) lines.push('#EXT-X-DISCONTINUITY');
             if (item === first || item.discontinuity) lines.push('#EXT-X-TWITCH-LIVE-SEQUENCE:' + item.sequence);
-            if (item.segment.map && (item.segment.map !== lastMap || item.discontinuity)) lines.push('#EXT-X-MAP:URI="' + item.segment.map + '"');
+            if (item.segment.map && (item.segment.map !== lastMap || item.discontinuity)) {
+                lines.push('#EXT-X-MAP:URI="' + (this.parts?.mapUrl(item.segment.map) ?? item.segment.map) + '"');
+            }
             lastMap = item.segment.map;
             if (item.date >= 0) lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(item.date).toISOString());
             if (!this.parts?.append(lines, item.sequence, item.segment)) {

@@ -457,6 +457,122 @@ test('Windows opens just the in-progress segment while the confirmed edge stays 
     assert.doesNotMatch(switched, /adsquared/);
 });
 
+function packet(pts) {
+    const bytes = Buffer.alloc(188);
+    bytes.set([0x47, 0x40, 1, 0x10, 0, 0, 1, 0xe0, 0, 0, 0, 0x80, 5, 0x21,
+        pts >>> 22, (pts >>> 14 & 254) | 1, pts >>> 7, (pts << 1 & 254) | 1, 0, 0, 1, 9, 0xf0]);
+    return bytes;
+}
+
+test('a delayed preroll preserves split delivery across a verified overlap and repeat', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = { main: withFutureHint(media(100, 102), 104), embed: AD };
+    const updates = [], probes = [];
+    const { load } = await relay(t, feeds, undefined, status => updates.push(status), {
+        getTargetLatency: () => 2,
+        readMedia: async function* () { yield Buffer.concat([packet(0), packet(81000)]); },
+        readText: async url => {
+            const key = new URL(url).pathname.slice(1, -5);
+            probes.push(key);
+            return { url, text: feeds[key] ?? AD };
+        },
+    });
+    assert.match(await load(), /\/103\/1\.ts/);
+    now = 2000;
+    feeds.main = AD;
+    feeds.embed = withFutureHint(media(101, 103, { signed: 'backup' }), 105);
+    const switched = await load();
+    assert.match(switched, /\/104\/1\.ts/);
+    assert.doesNotMatch(switched, /#EXT-X-DISCONTINUITY\n|adsquared|\/105\.ts/);
+    assert.ok(updates.at(-1).handoff && updates.at(-1).split);
+    probes.length = 0;
+    now += 900;
+    assert.equal(await load(), switched);
+    assert.deepEqual(probes.sort(), ['embed', 'main']);
+    now += 1100;
+    feeds.embed = AD;
+    assert.doesNotMatch(await load(), /\/104\/|adsquared/);
+    assert.equal(updates.at(-1).split, undefined);
+});
+
+test('a midroll between publications keeps a matching in-flight request through the return to live', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const live = (edge, signed) => withFutureHint(media(edge - 2, edge, { signed }), edge + 2);
+    const feeds = { main: live(100, 'host'), embed: AD };
+    const { load } = await relay(t, feeds, undefined, undefined, {
+        getTargetLatency: () => 2,
+        readMedia: async function* () { yield Buffer.concat([packet(0), packet(81000)]); },
+    });
+    await load();
+    now += 2000;
+    feeds.main = live(101, 'host');
+    const before = await load();
+    const tail = before.trim().split('\n').at(-1);
+    now += 900;
+    feeds.main = AD;
+    feeds.embed = live(101, 'backup');
+    assert.equal(await load(), before, 'the backup confirms both the edge and the outstanding piece');
+    assert.equal((await fetch(tail)).status, 200);
+    now += 1100;
+    feeds.embed = live(102, 'backup');
+    const during = await load();
+    assert.ok(during.includes(tail));
+    assert.match(during, /\/103\/1\.ts/);
+    now += 2000;
+    feeds.main = media(101, 103, { hints: false });
+    feeds.embed = live(103, 'backup');
+    assert.match(await load(), /\/104\/1\.ts/, 'keep the fast backup until the primary has safe hints');
+    now += 2000;
+    feeds.main = live(104, 'host');
+    const after = await load();
+    assert.match(after, /\/105\/1\.ts/);
+    assert.doesNotMatch(after, /adsquared|#EXT-X-DISCONTINUITY\n/);
+    now += 900;
+    feeds.main = AD;
+    feeds.embed = live(104, 'backup').replace('/105.ts', '/other.ts');
+    assert.doesNotMatch(await load(), /\/105\/|adsquared|other\.ts/);
+    assert.equal((await fetch(after.trim().split('\n').at(-1))).status, 404);
+});
+
+test('cold startup reuses confirmed video and initialization bytes with a bounded direct fallback', async t => {
+    let target = 2, now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = { main: media(100, 102, { map: 'init.mp4', hints: false }) };
+    const reads = [];
+    const { load, resolve } = await relay(t, feeds, undefined, undefined, {
+        getTargetLatency: () => target,
+        readMedia: async function* (uri) {
+            reads.push(new URL(uri).pathname);
+            if (uri.includes('102.ts')) yield Buffer.alloc(8 * 1024 * 1024 + 1);
+            else yield Buffer.from(uri.endsWith('.mp4') ? 'init' : 'video');
+        },
+    });
+    const first = await load();
+    const [opening, next] = first.split('\n').filter(line => line.startsWith('http://'));
+    const init = first.match(/#EXT-X-MAP:URI="([^"]+)"/)[1];
+    assert.match(opening, /\/101\/whole\.ts$/);
+    assert.match(init, /^http:\/\/127\.0\.0\.1:.*\/init\.mp4$/);
+    assert.deepEqual(reads, ['/live/101.ts']);
+    assert.equal(await (await fetch(init)).text(), 'init');
+    assert.equal(await (await fetch(opening)).text(), 'video');
+    const fallback = await fetch(next, { redirect: 'manual' });
+    assert.equal(fallback.status, 302);
+    assert.equal(fallback.headers.get('location'), CDN + '/live/102.ts?session=a');
+    assert.deepEqual(reads, ['/live/101.ts', '/init.mp4', '/live/102.ts']);
+    assert.equal((await fetch(next.replace('/102/', '/999/'))).status, 404);
+    now += 3000;
+    feeds.main = media(120, 122, { map: 'new.mp4', hints: false });
+    await load();
+    assert.equal((await fetch(opening)).status, 404);
+    assert.equal((await fetch(init)).status, 404);
+    target = 4;
+    assert.doesNotMatch(await (await resolve()).load(), /http:\/\/127/);
+    assert.equal(reads.length, 3);
+});
+
+
 test('Windows serves a split only on the active solo route and withdraws it on an ad', async t => {
     let now = 0;
     t.mock.method(performance, 'now', () => now);
@@ -464,17 +580,15 @@ test('Windows serves a split only on the active solo route and withdraws it on a
     const updates = [];
     const tail = Promise.withResolvers();
     t.after(() => tail.resolve());
-    const packet = pts => {
-        const bytes = Buffer.alloc(188);
-        bytes.set([0x47, 0x40, 1, 0x10, 0, 0, 1, 0xe0, 0, 0, 0, 0x80, 5, 0x21,
-            pts >>> 22, (pts >>> 14 & 254) | 1, pts >>> 7, (pts << 1 & 254) | 1]);
-        return bytes;
-    };
     let reads = 0;
     const { load, resolve, result, end } = await relay(t, feeds, undefined, status => updates.push(status), {
         getTargetLatency: () => 2,
-        readMedia: async function* () {
+        readMedia: async function* (uri) {
             reads++;
+            if (uri.includes('/102.ts')) {
+                yield packet(0);
+                return;
+            }
             yield Buffer.concat([packet(0), packet(81000)]);
             await tail.promise;
             yield packet(135000);
@@ -483,7 +597,9 @@ test('Windows serves a split only on the active solo route and withdraws it on a
     const first = await load();
     assert.equal(updates.at(-1).split, true);
     assert.match(first, /#EXTINF:0\.9,live\nhttp:\/\/127\.0\.0\.1:\d+\/.*\/103\/0\.ts\n#EXTINF:1\.1,live/);
-    const urls = first.split('\n').filter(line => line.startsWith('http://'));
+    const [opening, ...urls] = first.split('\n').filter(line => line.startsWith('http://'));
+    assert.match(opening, /\/102\/whole\.ts$/);
+    assert.deepEqual(Buffer.from(await (await fetch(opening)).arrayBuffer()), packet(0));
     assert.equal(urls.length, 2);
     const head = await fetch(urls[0]);
     assert.equal(head.headers.get('access-control-allow-origin'), '*');
@@ -495,7 +611,7 @@ test('Windows serves a split only on the active solo route and withdraws it on a
     assert.equal(await load(), first);
     const tile = await resolve('tile');
     assert.doesNotMatch(await tile.load(), /http:\/\/127/);
-    assert.equal(reads, 1);
+    assert.equal(reads, 2, 'both the opening segment and the split are downloaded once');
     feeds.main = withFutureHint(media(101, 103), 105);
     now += 2100;
     const next = await load();
@@ -510,6 +626,7 @@ test('Windows serves a split only on the active solo route and withdraws it on a
     assert.equal(updates.at(-1).split, undefined);
     end({ stream_id: 'solo', sid: result.sid });
     assert.equal((await fetch(urls[0])).status, 404);
+    assert.equal((await fetch(opening)).status, 404);
 });
 
 test('early loading skips discontinuities, abnormal durations and changed maps', async t => {
@@ -1144,5 +1261,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.3', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.4', hooks: [] }, {}, null, null]);
 });

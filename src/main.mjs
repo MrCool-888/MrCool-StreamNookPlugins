@@ -2,7 +2,7 @@
 import { startPlaybackServer } from './playback.mjs';
 import { readStartupTarget, validateTarget } from './startup.mjs';
 
-const VERSION = '2.1.3';
+const VERSION = '2.1.4';
 const FRAME_LIMIT = 4 * 1024 * 1024;
 
 async function* readFrames(input) {

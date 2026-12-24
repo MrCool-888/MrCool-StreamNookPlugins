@@ -29,7 +29,8 @@ function encodePts(ticks) {
   b.set([0,0,1,0xe0,0,0,0,0x80,5]);
   b[9]=0x21 | (Number((v>>30n)&7n)<<1); b[10]=Number(v>>22n)&255;
   b[11]=1 | (Number((v>>15n)&127n)<<1); b[12]=Number(v>>7n)&255;
-  b[13]=1 | (Number(v&127n)<<1); return b;
+  b[13]=1 | (Number(v&127n)<<1);
+  return Buffer.concat([b, Buffer.from([0, 0, 0, 1, 9, 0xf0])]);
 }
 function tsPacket(payload, { adaptation = false } = {}) {
   const b = Buffer.alloc(188, 0xff); b[0]=0x47; b[1]=0x40; b[2]=0x31;
@@ -59,6 +60,17 @@ test('TS cuts at a timestamped video PES, ignoring interleaved audio', () => {
   assert.deepEqual(parser.scan(bytes), { offset: 376, seconds: 0.9 });
 });
 
+test('a timestamped continuation inside a compressed frame cannot end a piece', () => {
+  const continuation = encodePts(75000);
+  continuation.fill(0x55, 14);
+  const start = tsPacket(encodePts(0));
+  const partial = Buffer.concat([start, tsPacket(continuation)]);
+  const parser = new Boundary(null);
+  assert.equal(parser.scan(partial), undefined);
+  assert.deepEqual(parser.scan(Buffer.concat([partial, tsPacket(encodePts(81000))])),
+    { offset: 376, seconds: 0.9 });
+});
+
 test('an interrupted tail retries the same sequence without moving its split', async () => {
   const head = tsPacket(encodePts(0)), cut = tsPacket(encodePts(81000)), end = tsPacket(encodePts(126000));
   const cache = new Map();
@@ -71,7 +83,7 @@ test('an interrupted tail retries the same sequence without moving its split', a
   }
   const controller = new AbortController();
   const parts = new PartWindow('http://localhost/', controller.signal, null, open, cache);
-  const window = { window: [{ sequence: 10 }] };
+  const window = { window: [{ sequence: 10, segment: {} }] };
   for (let sn = 11; sn <= 17; sn++) {
     const hint = { liveSequence: sn, duration: 2 };
     assert.equal(await parts.prepare(window, hint, true), true);
@@ -91,13 +103,28 @@ test('an interrupted tail retries the same sequence without moving its split', a
   assert.equal(await parts.read(17, 0), null);
 });
 
+test('one interrupted segment does not disable an established split feed', async () => {
+  let requests = 0;
+  const parts = new PartWindow('http://localhost/', new AbortController().signal, null, async function* () {
+    if (++requests === 2) throw Error('interrupted');
+    yield Buffer.concat([tsPacket(encodePts(0)), tsPacket(encodePts(81000))]);
+  }, new Map());
+  const win = { window: [{ sequence: 1, segment: {} }] };
+  const prepare = liveSequence => parts.prepare(win, { liveSequence, duration: 2 }, true);
+  assert.equal(await prepare(2), true);
+  assert.equal(await prepare(3), false);
+  assert.equal(await prepare(3), false);
+  assert.equal(await prepare(4), true);
+  assert.equal(requests, 3);
+});
+
 test('unsupported or oversized media stays whole, and retries are bounded', async () => {
   let reads = 0;
   const parts = new PartWindow('http://localhost/', new AbortController().signal, null, async function* () {
     reads++;
     yield Buffer.alloc(8 * 1024 * 1024 + 1);
   }, new Map());
-  const win = { window: [{ sequence: 1 }] };
+  const win = { window: [{ sequence: 1, segment: {} }] };
   const first = { duration: 2, liveSequence: 5 };
   assert.equal(await parts.prepare(win, first, false), false);
   assert.equal(await parts.prepare(win, first, true), false);

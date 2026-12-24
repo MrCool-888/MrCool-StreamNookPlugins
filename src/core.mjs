@@ -100,7 +100,8 @@ class MediaLane {
         for (const variant of variants) {
             const candidate = await this.readVariant(feed, context, master, variant);
             if (this.session.signal.aborted) return null;
-            if (main || this.advances(candidate)) {
+            if (main || this.advances(candidate) || this.confirmsSplit(candidate) ||
+                (this.window.parts && variant.uri === this.lastVariant && this.usable(candidate, performance.now()))) {
                 sample = candidate;
                 break;
             }
@@ -163,6 +164,13 @@ class MediaLane {
             (this.window.lastLive === null || sample.edge.liveSequence > this.window.lastLive);
     }
 
+    confirmsSplit(sample) {
+        const now = performance.now();
+        return sample?.edge && sample.context !== this.window.source &&
+            now - sample.at <= STARTUP_SAMPLE_MAX_AGE && now - this.lastAdvanceAt < SAMPLE_MAX_AGE &&
+            !(now < this.feeds.get(sample.context)?.retryAt) && this.window.confirmsSplit(sample.playlist);
+    }
+
     coolDown(context) {
         const feed = this.feeds.get(context);
         feed.retryAt = performance.now() + 15000;
@@ -208,7 +216,10 @@ class MediaLane {
         if (!sample) return this.window.render(false);
         const before = this.window.lastLive;
         const source = this.window.source;
-        if (!this.window.accept(sample.playlist, sample.context)) return this.window.render(false);
+        // A repeat can vouch for an outstanding split. Switch clocks and
+        // ownership only when the backup actually supplies a new segment.
+        const repeat = this.confirmsSplit(sample);
+        if (!this.window.accept(sample.playlist, repeat ? source : sample.context)) return this.window.render(false);
         if (this.window.lastLive !== before) {
             const variant = sample.playlist.segments.at(-1).variant ?? sample.variant.uri;
             if (source !== sample.context || this.lastVariant !== variant) this.handoff++;
@@ -258,7 +269,8 @@ class MediaLane {
 
     async raceProfiles(feeds, budget) {
         if (!feeds.length || this.session.signal.aborted) return null;
-        const ready = () => this.preferredBackup(feeds.map(feed => feed.sample).filter(sample => this.advances(sample)));
+        const playable = sample => this.advances(sample) || this.confirmsSplit(sample);
+        const ready = () => this.preferredBackup(feeds.map(feed => feed.sample).filter(playable));
         const requests = feeds.map(feed => this.refresh(feed, this.standbys.includes(feed) ? 200 : 1400));
         const all = Promise.all(requests);
         const settle = () => Promise.race([all, wait(Math.min(PROFILE_GRACE, budget))]);
@@ -268,7 +280,7 @@ class MediaLane {
         }
         const first = Promise.any(requests.map(async pending => {
             const sample = await pending;
-            if (!this.advances(sample)) throw new Error('No usable live segments');
+            if (!playable(sample)) throw new Error('No usable live segments');
         })).then(() => true, () => false);
         // Give similarly fast profiles a brief chance at matching quality or a fresher edge.
         await Promise.race([wait(budget), first.then(hit => hit ? settle() : null)]);
@@ -375,7 +387,7 @@ class MediaLane {
         const main = this.refresh(mainFeed);
         const activeBackup = this.window.source === 'main' ? null : this.feeds.get(this.window.source);
         const warm = activeBackup ?? this.feeds.get('embed') ?? this.feeds.get('popout');
-        const warming = this.refresh(warm, 1100);
+        const warming = this.refresh(warm, this.split || activeBackup ? 200 : 1100);
         const site = this.feeds.get('site');
         // The host often uses an embed feed even when the normal Twitch site has a preroll.
         if (checkSite && site) this.refresh(site, SITE_CHECK_INTERVAL);
@@ -398,6 +410,16 @@ class MediaLane {
         const now = performance.now();
         if (this.usable(primary, now)) {
             const tail = this.window.window.at(-1)?.segment;
+            // After a midroll, Twitch may list live video beside old ad
+            // markers for another playlist window. The recovered tail has
+            // no safe hints yet. Don't lose a segment by switching back early.
+            if (activeBackup && this.split && primary.context === 'main' &&
+                !primary.playlist.ended && primary.playlist.hints.length < 2) {
+                const current = await Promise.race([warming, wait(HANDOFF_BUDGET)]);
+                if (this.advances(current) && current.variant.uri === this.lastVariant &&
+                    fullQuality(current.variant, this.target) && current.playlist.hints.length >= 2 &&
+                    compareEdge(current, primary) >= 0) return this.publish(current);
+            }
             if (!tail || primary.edge.liveSequence !== tail.liveSequence || primary.playlist.ended) return this.publish(primary);
 
             const age = now - this.lastAdvanceAt;
@@ -425,6 +447,17 @@ class MediaLane {
             return this.publish(primary);
         }
 
+        // During an ad break the clean feed may repeat between publications.
+        // Keep its split stream on the same clock instead of racing every
+        // profile (and every lower rendition) on each sub-second reload.
+        if ((this.split || (activeBackup && this.window.parts)) && !this.nextQualityCheck) {
+            const current = await Promise.race([warming, wait(HANDOFF_BUDGET)]);
+            if (this.confirmsSplit(current) || canHandoff(current)) return this.publish(current);
+            if (activeBackup && this.usable(current, performance.now()) && current.variant.uri === this.lastVariant &&
+                performance.now() - this.lastAdvanceAt < current.edge.duration * 1000) {
+                return this.publish(current);
+            }
+        }
         const backup = await this.findBackup();
         const active = activeBackup?.sample;
         return this.publish(backup ?? (this.usable(active, performance.now()) ? active : null));

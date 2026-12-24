@@ -83,10 +83,18 @@ async function startPlaybackServer({
     const server = createServer(async (request, response) => {
         try {
             const path = request.url.split('?')[0];
-            const part = /^\/([a-f0-9-]{36})\/(\d{1,2})\/(\d+)\/([01])\.ts$/.exec(path);
+            const part = /^\/([a-f0-9-]{36})\/(\d{1,2})\/(\d+)\/([01]\.ts|whole\.ts|init\.mp4)$/.exec(path);
             if (part && request.method === 'GET' && request.headers.host === authority) {
                 const parts = sessions.get(part[1])?.lanes.get(Number(part[2]))?.window.parts;
-                const data = await parts?.read(Number(part[3]), Number(part[4]));
+                const sn = Number(part[3]);
+                const whole = part[4] === 'whole.ts' || part[4] === 'init.mp4';
+                const result = whole ? await parts?.readWhole(sn, part[4] === 'init.mp4') : null;
+                if (result?.redirect) {
+                    response.writeHead(302, { Location: result.redirect, 'Access-Control-Allow-Origin': '*',
+                        'Cache-Control': 'no-store' }).end();
+                    return;
+                }
+                const data = whole ? result?.data : await parts?.read(sn, Number(part[4][0]));
                 response.writeHead(data ? 200 : 404, { 'Access-Control-Allow-Origin': '*',
                     'Cache-Control': 'no-store', 'Content-Type': 'application/octet-stream' }).end(data ?? '');
                 return;

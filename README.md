@@ -28,11 +28,11 @@ Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook. 
 
 CleanFeed sets StreamNook’s **Target latency** to **1.0 s** the first time it initializes this setting. Later changes in **Settings → Player → Latency & Buffering** are kept. The target controls how much video is buffered ahead of playback. Total delay also depends on Twitch’s publishing schedule, the player and your connection.
 
-CleanFeed 2.1.5 improves midroll playback on Windows. When the active stream and its backups show ads together, CleanFeed can reopen blocked public playback sessions without restarting the player. If Twitch changes the URL for the same video, CleanFeed checks the timestamps and compares the first 64 KiB with video already in memory before continuing early delivery.
+CleanFeed 2.1.6 delivers supported four-second Twitch segments in roughly one-second pieces on Windows. When Twitch repeats a playlist, CleanFeed checks for new video as the current piece finishes. If a break shortens the segment, only pieces that have started arriving are listed.
 
 With one stream open and **Target latency** set between **1 and 2 seconds**, CleanFeed starts fetching the opening video while it prepares the playlist. If a preroll begins a few seconds later, it can keep delivering video early when the backup confirms the same live segment.
 
-On supported Twitch broadcasts, the player can start decoding part of the next segment while the rest downloads. CleanFeed sets the starting position before the first frame and leaves playback alone after that.
+On supported Twitch broadcasts, CleanFeed sets the starting position before the first frame. If buffering leaves playback behind, CleanFeed can temporarily play at 1.055× to recover lost time without jumping forward. It stops when the buffer runs low or you pause, seek or change speed.
 
 With this mode active, CleanFeed keeps about 1.38 seconds of video ahead at startup. A target above 2 seconds keeps whole-segment playback. The saved setting stays unchanged. Channels without early downloads, unsupported formats and slow responses use the whole-segment path. Actual delay varies by channel and connection.
 

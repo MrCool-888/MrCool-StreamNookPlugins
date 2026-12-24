@@ -464,6 +464,51 @@ function packet(pts) {
     return bytes;
 }
 
+test('long TS segments refill progressively and a repeat at the tail catches the next publication', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const list = last => withFutureHint(media(100, last, { duration: 4.167 }), last + 2);
+    const finish = Promise.withResolvers();
+    t.after(() => finish.resolve());
+    const packets = [0, 94500, 188100, 281700, 351000].map(packet);
+    let reads = 0;
+    const { load } = await relay(t, {}, undefined, undefined, {
+        getTargetLatency: () => 1,
+        readText: async url => ({ url, text: url.endsWith('/main.m3u8') ? list(++reads <= 3 ? 102 : 103) : AD }),
+        readMedia: async function* () {
+            yield Buffer.concat(packets.slice(0, 2));
+            await finish.promise;
+            yield Buffer.concat(packets.slice(2));
+        },
+    });
+    const first = await load();
+    let urls = first.split('\n').filter(line => line.startsWith('http://'));
+    assert.equal(urls.length, 2);
+    assert.deepEqual(Buffer.from(await (await fetch(urls[0])).arrayBuffer()), packets[0]);
+    finish.resolve();
+    now += 950;
+    urls = (await load()).split('\n').filter(line => line.startsWith('http://'));
+    assert.equal(urls.length, 4);
+    const pieces = await Promise.all(urls.map(async url => Buffer.from(await (await fetch(url)).arrayBuffer())));
+    assert.deepEqual(Buffer.concat(pieces), Buffer.concat(packets));
+    now += 2900;
+    const second = await load();
+    assert.match(second, /\/104\/1\.ts/);
+    for (const url of urls) assert.ok(second.includes(url));
+    assert.equal(reads, 4);
+});
+
+test('a failed long-segment probe does not promote the whole in-flight segment', async t => {
+    const feeds = { main: withFutureHint(media(100, 102, { duration: 4.167 }), 104) };
+    const { load } = await relay(t, feeds, undefined, undefined, {
+        getTargetLatency: () => 1,
+        readMedia: async function* () { yield packet(0); },
+    });
+    const body = await load();
+    assert.equal(body.match(/#EXTINF:/g).length, 3);
+    assert.doesNotMatch(body, /http:\/\/127/);
+});
+
 test('a delayed preroll preserves split delivery across a verified overlap and repeat', async t => {
     let now = 0;
     t.mock.method(performance, 'now', () => now);
@@ -1223,7 +1268,7 @@ test('StreamNook 8.11 shows the lifecycle panel and brands its shield card only 
     assert.equal(detail.firstChild.data, 'Ads are blocked on this stream.');
     assert.equal(turbo.firstChild.data, 'Ad-free via Twitch Turbo');
     playerEvents.get('playing')({ target: video });
-    assert.equal(playerEvents.has('timeupdate'), false);
+    playerEvents.get('timeupdate')({ target: video });
     assert.equal(video.currentTime, 24, 'a late status leaves playback in place');
 
     status(false);
@@ -1336,5 +1381,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.5', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.6', hooks: [] }, {}, null, null]);
 });

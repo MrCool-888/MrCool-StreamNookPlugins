@@ -265,7 +265,7 @@ class LiveWindow {
         }
         if (playlist.segments.at(-1) !== overlap || playlist.ended || playlist.prefetchBoundary) return;
         const entry = this.parts.entries.get(this.earlySequence);
-        const hint = this.inProgress(playlist.hints, false);
+        const hint = this.inProgress(playlist.hints, false, entry?.count === 4);
         if (entry && hint && !sameResource(entry.uri, hint.uri) &&
             await this.parts.matchesPrefix(hint.liveSequence, hint.uri)) playlist.verifiedHint = entry;
     }
@@ -338,14 +338,15 @@ class LiveWindow {
     // Twitch's first hint is being encoded now. The second is in the
     // future. Require an uninterrupted run of regular live video and both
     // consecutive hints before asking a whole-segment player to load early.
-    inProgress(hints = this.hints, boundary = this.prefetchBoundary) {
+    inProgress(hints = this.hints, boundary = this.prefetchBoundary, allowLong = false) {
         const last = this.window.at(-1);
         const previous = this.window.at(-2);
         const [hint, next] = hints;
         if (!previous || this.ended || boundary || this.pendingBoundary ||
             last.discontinuity || (previous.source !== last.source && !last.matchedOverlap) ||
             !previous.segment.verifiedLive || !last.segment.verifiedLive ||
-            last.segment.duration > 2.1 || last.segment.duration < 0.9 ||
+            (last.segment.duration > 2.1 && !(allowLong && !last.segment.map &&
+                last.segment.duration >= 3.95 && last.segment.duration <= 4.2)) || last.segment.duration < 0.9 ||
             Math.abs(previous.segment.duration - last.segment.duration) > 0.1 ||
             hint?.liveSequence !== last.sequence + 1 || next?.liveSequence !== last.sequence + 2 ||
             !sameResource(hint.map, last.segment.map) || !sameResource(next.map, hint.map) ||
@@ -366,7 +367,7 @@ class LiveWindow {
         if (!edge?.verifiedLive || edge.discontinuity || edge.liveSequence !== this.lastLive ||
             (!sameResource(edge.uri, last.uri) && playlist.verifiedOverlap !== last) || !sameResource(edge.map, last.map) ||
             Math.abs(edge.duration - last.duration) > 0.02) return false;
-        const hint = this.inProgress(playlist.hints, false);
+        const hint = this.inProgress(playlist.hints, false, entry.count === 4);
         return !!hint && (sameResource(entry.uri, hint.uri) || playlist.verifiedHint === entry);
     }
 
@@ -391,7 +392,9 @@ class LiveWindow {
                 if (depth >= STARTUP_BUFFER || item.discontinuity) break;
             }
             if (depth >= STARTUP_BUFFER) {
-                lines.push('#EXT-X-START:TIME-OFFSET=-' + STARTUP_BUFFER + ',PRECISE=NO');
+                const start = early?.duration > 3 && this.parts ?
+                    Math.min(STARTUP_BUFFER, this.parts.startDepth(early) - 0.1) : STARTUP_BUFFER;
+                lines.push('#EXT-X-START:TIME-OFFSET=-' + start + ',PRECISE=NO');
             }
         }
         let lastMap = null;
@@ -411,7 +414,7 @@ class LiveWindow {
             // Keep the confirmed sequence separate for freshness, clock checks
             // and ad recovery. Do not advertise the second hint to another relay.
             if (this.nextDate >= 0) lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(this.nextDate).toISOString());
-            if (!this.parts?.append(lines, early.liveSequence, early)) {
+            if (!this.parts?.append(lines, early.liveSequence, early, true)) {
                 lines.push('#EXTINF:' + early.duration + ',live', early.uri);
             }
         } else if (withHints && !this.ended) {

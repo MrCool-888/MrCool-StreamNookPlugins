@@ -235,14 +235,15 @@ class MediaLane {
             } else this.nextQualityCheck = 0;
         }
         const target = this.getTargetLatency?.();
-        const early = this.loadEarly && !sample.stitched && performance.now() - sample.at < SAMPLE_MAX_AGE
-            ? this.window.inProgress() : null;
-        this.earlyDuration = early?.duration ?? 0;
+        const tight = Number.isFinite(target) && target > 0 && target <= 2;
+        let early = this.loadEarly && !sample.stitched && performance.now() - sample.at < SAMPLE_MAX_AGE
+            ? this.window.inProgress(undefined, undefined, tight && !!this.window.parts) : null;
         if (this.window.parts) {
-            const tight = Number.isFinite(target) && target > 0 && target <= 2;
             this.split = await this.window.parts.prepare(this.window, early, tight);
             if (this.session.signal.aborted) return null;
+            if (!this.split && early?.duration > 2.1) early = null;
         }
+        this.earlyDuration = early?.duration ?? 0;
         return this.window.render(true, target, early);
     }
 
@@ -417,6 +418,25 @@ class MediaLane {
             performance.now() - prepared.at <= STARTUP_SAMPLE_MAX_AGE) return this.publish(prepared);
         const canHandoff = sample => this.advances(sample) &&
             (sample.context === this.window.source || fullQuality(sample.variant, this.target));
+        // A repeated playlist costs another half target duration in hls.js.
+        // Once the player is reading the final piece, use its completion as
+        // the publication clock. This also works when we joined mid-segment.
+        const recheck = async sample => {
+            if (!checkSite || !this.split || sample?.context !== this.window.source ||
+                sample.playlist.ended || sample.playlist.ads || sample.edge?.liveSequence !== this.window.lastLive ||
+                !isOneSegmentTarget(this.getTargetLatency?.(), sample.edge.duration)) return;
+            const piece = await Promise.race([this.window.parts.waitForPiece(this.window.earlySequence), wait(1100)]);
+            if (piece === 'advanced') return sample;
+            if (piece !== 'complete') return;
+            const feed = this.feeds.get(sample.context);
+            for (let i = 0; i < 3 && !this.session.signal.aborted; i++) {
+                if (i) await wait(100);
+                const fresh = await Promise.race([this.refresh(feed, 0), wait(EDGE_RECHECK_TIMEOUT)]);
+                if (!fresh || fresh.playlist.ads || fresh.playlist.ended || this.advances(fresh)) return fresh;
+                sample = fresh;
+            }
+            return sample;
+        };
         // If both the primary and standby hang, don't wait for their network
         // timeouts before trying the other profiles. A late primary can still win.
         let primary = await Promise.race([main, wait(HANDOFF_BUDGET)]);
@@ -447,6 +467,9 @@ class MediaLane {
             const age = now - this.lastAdvanceAt;
             const segmentTime = tail.duration * 1000;
             if (age >= segmentTime && canHandoff(warm.sample)) return this.publish(warm.sample);
+            const next = await recheck(primary);
+            if (next?.playlist.ads) return this.publish(await this.findBackup());
+            if (this.usable(next, performance.now())) return this.publish(next);
             const target = this.getTargetLatency?.();
             if (checkSite && isOneSegmentTarget(target, tail.duration) &&
                 age >= segmentTime - EDGE_RECHECK_TIMEOUT) {
@@ -477,7 +500,9 @@ class MediaLane {
             if (this.confirmsSplit(current) || canHandoff(current)) return this.publish(current);
             if (activeBackup && this.usable(current, performance.now()) && current.variant.uri === this.lastVariant &&
                 performance.now() - this.lastAdvanceAt < current.edge.duration * 1000) {
-                return this.publish(current);
+                const next = await recheck(current);
+                if (this.usable(next, performance.now())) return this.publish(next);
+                if (!next?.playlist.ads) return this.publish(current);
             }
         }
         const backup = await this.findBackup();

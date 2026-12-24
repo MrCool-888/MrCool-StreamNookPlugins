@@ -54,6 +54,65 @@ test('split delivery places the player before its first frame and never seeks ag
     assert.equal(s.video.currentTime, 27.62);
 });
 
+function stalled(t) {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const s = setup(t, { isSplit: () => true, getEarlyDuration: () => 4.167,
+        getTarget: () => 1, video: { currentTime: 28, playbackRate: 1 } });
+    s.emit('play');
+    s.emit('playing');
+    s.video.readyState = 2;
+    s.emit('waiting');
+    now = 1500;
+    s.video.readyState = 3;
+    s.video.buffered = ranges([[20, 31]]);
+    s.emit('playing');
+    return { ...s, advance(ms) { now += ms; s.video.currentTime += ms * s.video.playbackRate / 1000; } };
+}
+
+test('after a 1.5s stall, recover elapsed time without seeking or overshooting', t => {
+    const s = stalled(t);
+    assert.equal(s.video.currentTime, 27.62);
+    assert.ok(s.video.playbackRate > 1);
+    s.advance(26000);
+    const position = s.video.currentTime;
+    s.video.buffered = ranges([[35, position + 2]]);
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1);
+    assert.equal(s.video.currentTime, position);
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1);
+});
+
+test('catch-up stops at gaps, yields to manual speed and never resumes after seeking', t => {
+    const s = stalled(t);
+    s.video.buffered = ranges([[24, 27.7], [29, 35]]);
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1);
+    s.video.buffered = ranges([[24, 35]]);
+    s.emit('timeupdate');
+    assert.ok(s.video.playbackRate > 1);
+    s.video.playbackRate = 1.25;
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1.25);
+    s.video.playbackRate = 1;
+    s.emit('seeking');
+    s.emit('waiting');
+    s.advance(1500);
+    s.emit('playing');
+    assert.equal(s.video.playbackRate, 1);
+});
+
+for (const event of ['pause', 'emptied', 'seeking', 'dispose']) {
+    test('stall recovery releases its rate on ' + event, t => {
+        const s = stalled(t);
+        assert.ok(s.video.playbackRate > 1);
+        if (event === 'dispose') s.startup.dispose();
+        else s.emit(event);
+        assert.equal(s.video.playbackRate, 1);
+    });
+}
+
 test('split delivery preserves larger cushions and disconnected ranges', t => {
     const s = setup(t, { isSplit: () => true, getEarlyDuration: () => 2, video: { currentTime: 25 } });
     s.emit('play');

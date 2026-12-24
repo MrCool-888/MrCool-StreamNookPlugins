@@ -11,6 +11,9 @@ const EARLY_MARGIN_SECS = 0.1;
 // A typical two-second segment now refills in ~0.85s and ~1.15s.
 // Cover the longer interval and a small amount of delivery jitter.
 const SPLIT_RESERVE_SECS = 1.38;
+// StreamNook controls rates from 1.0 through 1.05 on its playlist path.
+// Use one temporary rate outside that range so two controllers never alternate.
+const RECOVERY_RATE = 1.055;
 const PUBLISHED_RESERVE_SECS = 2.2;
 const INITIAL_SEEK_TOLERANCE_SECS = 0.25;
 const LEGACY_TITLE = 'Ad-free via plugin';
@@ -193,6 +196,7 @@ function mountBadge(isBlocking) {
 
 export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDuration = () => 0, isSplit = () => false) {
     const sources = new WeakMap();
+    let recovery;
     const playerSelector = PLAYER_CONTAINER + ' video';
     const mediaPrototype = globalThis.HTMLMediaElement?.prototype;
     // StreamNook exposes the buffered end as duration for the live seek bar.
@@ -213,6 +217,58 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
     function stop({ target }) {
         const source = sourceFor(target);
         if (source) source.done = true;
+    }
+
+    function releaseRate() {
+        if (recovery?.ownsRate && recovery.video.playbackRate === RECOVERY_RATE) recovery.video.playbackRate = 1;
+        if (recovery) recovery.ownsRate = false;
+    }
+
+    function cancel({ target }) {
+        const source = sources.get(target);
+        if (source?.started) source.followLive = false;
+        if (recovery?.video === target) {
+            releaseRate();
+            recovery = undefined;
+        }
+    }
+
+    function waiting({ target: video }) {
+        const source = sources.get(video);
+        if (!source?.followLive || video.seeking || video.paused || !isServing() || !isSplit() ||
+            source !== sourceFor(video) || document.hidden) return;
+        if (recovery?.video === video) {
+            releaseRate();
+            return;
+        }
+        if (video.playbackRate !== 1) return;
+        releaseRate();
+        recovery = { video, source, at: performance.now(), time: video.currentTime };
+    }
+
+    // Recover only the time lost while waiting or opening. Compare wall and
+    // media time so any catch-up already done by the player also counts.
+    function recover({ target: video }) {
+        if (!recovery || recovery.video !== video) return;
+        const { source, at, time, ownsRate } = recovery;
+        const elapsed = (performance.now() - at) / 1000;
+        const lost = elapsed - (video.currentTime - time);
+        if (source !== sourceFor(video) || !isServing() || !isSplit() || getTarget() !== source.target ||
+            video.paused || video.seeking || video.ended || document.hidden || !isLive(video) ||
+            elapsed > 65 || (ownsRate ? video.playbackRate !== RECOVERY_RATE : video.playbackRate !== 1) ||
+            (video.readyState >= 3 && lost < (ownsRate ? 0.12 : 0.25))) {
+            releaseRate();
+            recovery = undefined;
+            return;
+        }
+        const b = video.buffered;
+        const i = b.length - 1;
+        const ahead = i >= 0 && b.start(i) <= video.currentTime ? b.end(i) - video.currentTime : 0;
+        if (video.readyState < 3 || ahead < 0.65) releaseRate();
+        else if (!ownsRate && ahead >= 1.75) {
+            video.playbackRate = RECOVERY_RATE;
+            recovery.ownsRate = true;
+        }
     }
 
     function prepare({ target: video }) {
@@ -237,7 +293,10 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
         if (Math.min(video.currentTime, position) <= buffer.start(last) ||
             Math.abs(ahead - target) > INITIAL_SEEK_TOLERANCE_SECS ||
             (partial ? Math.abs(movement) : movement) < 0.05) return;
-        try { video.currentTime = position; }
+        try {
+            video.currentTime = position;
+            if (partial) source.target = target;
+        }
         catch { log('Could not set the initial live buffer'); }
     }
 
@@ -251,20 +310,35 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
         playing: event => {
             const video = event.target;
             const source = sourceFor(video);
-            if (!source || source.started) return;
+            if (!source) return;
+            if (source.started) return recover(event);
             source.done = true;
             source.started = true;
             if (!isServing() || !isLive(video) || !video.buffered.length) return;
+            source.followLive = !!source.target;
             const ahead = video.buffered.end(video.buffered.length - 1) - video.currentTime;
+            // Another piece can land between the initial seek and first
+            // frame. Recover that surplus gradually without a second seek.
+            if (source.followLive && getEarlyDuration() > 3 && ahead > SPLIT_RESERVE_SECS + 0.8) {
+                waiting(event);
+                if (recovery?.video === video) recovery.at -= (ahead - SPLIT_RESERVE_SECS) * 1000;
+            }
             log('Live playback started with ' + ahead.toFixed(2) + 's buffered ahead');
         },
-        pause: stop,
+        pause: event => { stop(event); cancel(event); },
+        seeking: cancel,
+        emptied: cancel,
+        ended: cancel,
+        waiting,
+        timeupdate: recover,
         pointerdown: onUserInput,
         keydown: onUserInput,
     };
     for (const [event, handler] of Object.entries(listeners)) document.addEventListener(event, handler, true);
     return {
         dispose() {
+            releaseRate();
+            recovery = undefined;
             for (const [event, handler] of Object.entries(listeners)) document.removeEventListener(event, handler, true);
         },
     };
@@ -389,7 +463,8 @@ export function activate(api) {
             window.clearTimeout(playbackExpiration);
             const serving = payload.value?.serving === true;
             const duration = payload.value?.earlyDuration;
-            earlyDuration = serving && Number.isFinite(duration) && duration >= 0.9 && duration <= 2.1 ? duration : 0;
+            earlyDuration = serving && Number.isFinite(duration) && duration >= 0.9 &&
+                (duration <= 2.1 || (payload.value?.split === true && duration >= 3.95 && duration <= 4.2)) ? duration : 0;
             split = serving && payload.value?.split === true;
             update({ serving });
             const handoff = payload.value?.handoff;

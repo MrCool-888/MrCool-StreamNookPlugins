@@ -83,7 +83,7 @@ async function startPlaybackServer({
     const server = createServer(async (request, response) => {
         try {
             const path = request.url.split('?')[0];
-            const part = /^\/([a-f0-9-]{36})\/(\d{1,2})\/(\d+)\/([01]\.ts|whole\.ts|init\.mp4)$/.exec(path);
+            const part = /^\/([a-f0-9-]{36})\/(\d{1,2})\/(\d+)\/([0-3]\.ts|whole\.ts|init\.mp4)$/.exec(path);
             if (part && request.method === 'GET' && request.headers.host === authority) {
                 const parts = sessions.get(part[1])?.lanes.get(Number(part[2]))?.window.parts;
                 const sn = Number(part[3]);

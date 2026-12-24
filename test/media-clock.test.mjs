@@ -71,6 +71,35 @@ test('a timestamped continuation inside a compressed frame cannot end a piece', 
     { offset: 376, seconds: 0.9 });
 });
 
+test('a shortened long segment ends with real video and accounts for only the pieces listed', async () => {
+  const data = [0, 93600, 188100, 243000].map(pts => tsPacket(encodePts(pts)));
+  const finish = Promise.withResolvers();
+  const parts = new PartWindow('http://localhost', new AbortController().signal, null, async function* () {
+    yield Buffer.concat(data.slice(0, 2));
+    await finish.promise;
+    yield Buffer.concat(data.slice(2));
+  }, new Map());
+  const win = { window: [{ sequence: 10, segment: {} }] };
+  const hint = { duration: 4.167, liveSequence: 11 };
+  assert.equal(await parts.prepare(win, hint, true), true);
+  parts.visible = 11;
+  const opening = [];
+  parts.append(opening, 11, hint, true);
+  assert.equal(opening.length, 4);
+  assert.deepEqual(await parts.read(11, 0), data[0]);
+  assert.equal(await parts.read(11, 2), null);
+  finish.resolve();
+  assert.deepEqual(await parts.read(11, 1), data[1]);
+  const confirmed = [];
+  parts.append(confirmed, 11, { duration: 2.9 });
+  assert.equal(confirmed.length, 6);
+  assert.deepEqual(await parts.read(11, 2), Buffer.concat(data.slice(2)));
+  assert.equal(await parts.read(11, 3), null);
+  win.window[0].sequence = 12;
+  await parts.prepare(win, null, false);
+  assert.equal(parts.extra, 2);
+});
+
 test('an interrupted tail retries the same sequence without moving its split', async () => {
   const head = tsPacket(encodePts(0)), cut = tsPacket(encodePts(81000)), end = tsPacket(encodePts(126000));
   const cache = new Map();

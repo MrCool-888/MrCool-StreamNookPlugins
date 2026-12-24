@@ -35,7 +35,7 @@ export class Boundary {
         this.offset = 0;
     }
 
-    scan(data) {
+    scan(data, minimum = 0.81, maximum = 0.97) {
         const init = this.init;
         while (this.offset + (init ? 8 : 188) <= data.length) {
             const i = this.offset;
@@ -68,8 +68,8 @@ export class Boundary {
             const elapsed = timestamp - this.start;
             // Keep the first piece short enough that the host's 3 s gate
             // opens on the second piece of a normal two-second segment.
-            if (elapsed > 0.97) fail();
-            if (elapsed >= 0.81) return { offset: i, seconds: Number(elapsed.toFixed(5)) };
+            if (elapsed > maximum) fail();
+            if (elapsed >= minimum) return { offset: i, seconds: Number(elapsed.toFixed(5)) };
         }
     }
 }
@@ -79,7 +79,7 @@ export class Boundary {
 async function download(entry, signal, open, ready) {
     const body = await open(entry.uri, signal);
     const parser = new Boundary(entry.init);
-    let data = Buffer.alloc(128 * 1024), length = 0, cut;
+    let data = Buffer.alloc(128 * 1024), length = 0, offset = 0, index = 0;
     for await (const bytes of body) {
         const end = length + bytes.length;
         if (end > MAX_BYTES) fail();
@@ -90,15 +90,25 @@ async function download(entry, signal, open, ready) {
         }
         data.set(bytes, length);
         length = end;
-        if (cut) continue;
-        cut = parser.scan(data.subarray(0, length));
-        if (!cut) continue;
-        if (entry.seconds && entry.seconds !== cut.seconds) fail();
-        entry.seconds = cut.seconds;
-        ready.resolve(Buffer.from(data.subarray(0, cut.offset)));
+        while (index < (entry.finalCount ?? ready.length) - 1) {
+            const target = entry.duration * (index + 1) / ready.length;
+            const cut = ready.length === 2 ? parser.scan(data.subarray(0, length)) :
+                parser.scan(data.subarray(0, length), target - 0.02, target + 0.16);
+            if (!cut) break;
+            // Refetches must reproduce every boundary already served.
+            if (entry.cuts[index] && entry.cuts[index] !== cut.seconds) fail();
+            entry.cuts[index] = cut.seconds;
+            ready[index++].resolve(Buffer.from(data.subarray(offset, cut.offset)));
+            offset = cut.offset;
+        }
     }
-    if (!cut || length <= cut.offset) fail();
-    return Buffer.from(data.subarray(cut.offset, length));
+    if (!index || index < entry.cuts.length || length <= offset) fail();
+    // An ad can end a long segment early. The bytes after the last real
+    // cut are the final playable piece, even if we expected another second.
+    if (entry.finalCount && entry.finalCount !== index + 1) fail();
+    entry.finalCount = index + 1;
+    ready[index].resolve(Buffer.from(data.subarray(offset, length)));
+    for (let i = index + 1; i < ready.length; i++) ready[i].resolve(null);
 }
 
 // Only the desktop playlist counts the extra pieces. Ad detection and
@@ -185,12 +195,13 @@ export class PartWindow {
     }
 
     load(entry, controller = new AbortController()) {
-        const signal = AbortSignal.any([this.signal, controller.signal, AbortSignal.timeout(4000)]);
-        const ready = Promise.withResolvers();
-        const parts = [ready.promise, download(entry, signal, this.open, ready).catch(() => {
-            ready.resolve(null);
-            return null;
-        })];
+        const timeout = Math.ceil(entry.duration * 1000) + 2000;
+        const signal = AbortSignal.any([this.signal, controller.signal, AbortSignal.timeout(timeout)]);
+        const ready = Array.from({ length: entry.count }, () => Promise.withResolvers());
+        const parts = ready.map(part => part.promise);
+        download(entry, signal, this.open, ready).catch(() => {
+            for (const part of ready) part.resolve(null);
+        });
         // One shared budget across renditions and streams. Keep metadata
         // for older numbers so a rewind can refetch the same boundaries.
         return this.remember(entry, parts);
@@ -210,8 +221,18 @@ export class PartWindow {
                 init = this.init;
                 if (!init) return null;
             }
-            const entry = { uri: hint.uri, init, duration: hint.duration };
-            if (await this.load(entry, controller)[0]) return entry;
+            const entry = { uri: hint.uri, init, duration: hint.duration, count: hint.duration > 3 ? 4 : 2, listed: 2, cuts: [] };
+            const pieces = this.load(entry, controller);
+            if (await pieces[0]) {
+                // On a late join several seconds may already be on the wire.
+                // Include that burst in the first playlist instead of making
+                // the player wait a full reload to reach its startup gate.
+                clearTimeout(timer);
+                if (entry.count === 4 && !established) {
+                    await Promise.race([pieces[2], new Promise(resolve => setTimeout(resolve, 120))]);
+                }
+                return entry;
+            }
             this.cache.delete(entry);
             return null;
         } finally {
@@ -225,17 +246,17 @@ export class PartWindow {
         for (const [sn, entry] of this.entries) {
             if (sn < first) {
                 entry?.resume?.resolve();
-                if (entry) this.extra++;
+                if (entry) this.extra += entry.listed - 1;
                 this.cache.delete(entry);
                 this.entries.delete(sn);
             }
         }
         if (!hint) return false;
         const sn = hint.liveSequence;
-        // Never change how many playlist records an already listed number
-        // occupies, including when a slow or unsupported probe fell back.
+        // Never change a whole segment into a split after listing it.
         if (!this.entries.has(sn)) {
-            const eligible = enabled && hint.duration >= 1.95 && hint.duration <= 2.05 &&
+            const eligible = enabled && ((hint.duration >= 1.95 && hint.duration <= 2.05) ||
+                (!hint.map && hint.duration >= 3.95 && hint.duration <= 4.2)) &&
                 performance.now() >= (this.retryAt ?? 0);
             // A single slow segment during an ad transition shouldn't
             // disable a working split stream for the rest of the break.
@@ -259,6 +280,21 @@ export class PartWindow {
         this.entries.clear();
     }
 
+    async waitForPiece(sn) {
+        const entry = this.entries.get(sn);
+        if (!entry?.headServed || sn !== this.visible) return;
+        if (entry.cuts.length >= entry.listed) return 'advanced';
+        const pending = this.cache.get(entry)?.[entry.listed - 1];
+        if (!pending || !await pending) return;
+        return entry.cuts.length >= entry.listed ? 'advanced' : 'complete';
+    }
+
+    startDepth(hint) {
+        const entry = this.entries.get(hint.liveSequence);
+        if (entry?.count !== 4) return hint.duration;
+        return hint.duration * (entry.cuts.length + 1) / entry.count;
+    }
+
     waitForTail(entry) {
         // The player can already have the first piece when a midroll
         // withdraws the second. Wait one reload for clean confirmation.
@@ -274,9 +310,9 @@ export class PartWindow {
 
     async read(sn, part) {
         const entry = this.entries.get(sn);
-        if (!entry || this.signal.aborted) return null;
+        if (!entry || this.signal.aborted || part >= entry.listed) return null;
         const visible = () => !this.signal.aborted && sn <= this.visible && this.entries.get(sn) === entry;
-        const canWait = part === 1 && entry.headServed;
+        const canWait = part > 0 && entry.headServed;
         if (canWait && sn > this.visible) await this.waitForTail(entry);
         if (!visible()) return null;
         const revision = entry.revision;
@@ -296,7 +332,7 @@ export class PartWindow {
         return bytes;
     }
 
-    append(lines, sn, segment) {
+    append(lines, sn, segment, inProgress = false) {
         if (this.whole.has(sn)) {
             lines.push('#EXTINF:' + segment.duration + ',live', this.base + '/' + sn + '/whole.ts');
             return true;
@@ -312,12 +348,22 @@ export class PartWindow {
         entry.uri = segment.uri;
         entry.resume?.resolve();
         entry.resume = null;
-        // A truncated confirmation at a stream boundary must not give
-        // the already advertised tail a zero or negative duration.
-        const duration = segment.duration > entry.seconds ? segment.duration : entry.duration;
+        // Publish only pieces whose first packet has arrived. Freeze the
+        // count before assigning playlist sequence numbers to later video.
+        if (!inProgress) entry.finalCount ??= entry.cuts.length + 1;
+        entry.listed = entry.finalCount ?? entry.cuts.length + 1;
         const url = this.base + '/' + sn + '/';
-        lines.push('#EXTINF:' + entry.seconds + ',live', url + '0.ts',
-            '#EXTINF:' + Number((duration - entry.seconds).toFixed(5)) + ',live', url + '1.ts');
+        // The later access units are still being encoded. Keep the published
+        // offsets stable across reloads and let the decoder use the media PTS.
+        entry.offsets ??= Array.from({ length: entry.count - 1 }, (_, i) =>
+            entry.cuts[i] ?? entry.duration * (i + 1) / entry.count);
+        let previous = 0;
+        for (let i = 0; i < entry.listed; i++) {
+            const final = i + 1 === entry.listed && !inProgress;
+            const end = final && segment.duration > previous ? segment.duration : entry.offsets[i] ?? entry.duration;
+            lines.push('#EXTINF:' + Number((end - previous).toFixed(5)) + ',live', url + i + '.ts');
+            previous = end;
+        }
         return true;
     }
 }

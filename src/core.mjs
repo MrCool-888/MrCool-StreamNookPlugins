@@ -169,8 +169,11 @@ class MediaLane {
 
     confirmsSplit(sample) {
         const now = performance.now();
+        // The backup evidence must be fresh, but a four-second segment
+        // can still be in flight well after the two-second sample limit.
+        const duration = this.window.window.at(-1)?.segment.duration ?? 0;
         return sample?.edge && sample.context !== this.window.source &&
-            now - sample.at <= STARTUP_SAMPLE_MAX_AGE && now - this.lastAdvanceAt < SAMPLE_MAX_AGE &&
+            now - sample.at <= STARTUP_SAMPLE_MAX_AGE && now - this.lastAdvanceAt < Math.max(SAMPLE_MAX_AGE, duration * 1000) &&
             !(now < this.feeds.get(sample.context)?.retryAt) && this.window.confirmsSplit(sample.playlist);
     }
 

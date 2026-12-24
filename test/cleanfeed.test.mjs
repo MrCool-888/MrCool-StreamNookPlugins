@@ -498,6 +498,25 @@ test('long TS segments refill progressively and a repeat at the tail catches the
     assert.equal(reads, 4);
 });
 
+test('fresh matching backup evidence covers the second half of a long in-flight segment', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const live = withFutureHint(media(100, 102, { duration: 4.167 }), 104);
+    const feeds = { main: live, embed: AD };
+    const { load } = await relay(t, feeds, undefined, undefined, {
+        getTargetLatency: () => 1,
+        readMedia: async function* () { yield Buffer.concat([0, 94500, 188100, 281700, 351000].map(packet)); },
+    });
+    const opening = await load();
+    assert.match(opening, /\/103\/3\.ts/);
+    feeds.main = AD;
+    feeds.embed = live;
+    now = 3200;
+    assert.equal(await load(), opening);
+    now = 4300;
+    assert.doesNotMatch(await load(), /\/103\/|adsquared/);
+});
+
 test('a failed long-segment probe does not promote the whole in-flight segment', async t => {
     const feeds = { main: withFutureHint(media(100, 102, { duration: 4.167 }), 104) };
     const { load } = await relay(t, feeds, undefined, undefined, {

@@ -244,7 +244,7 @@ class MediaLane {
         if (this.window.parts) {
             this.split = await this.window.parts.prepare(this.window, early, tight);
             if (this.session.signal.aborted) return null;
-            if (!this.split && early?.duration > 2.1) early = null;
+            if (!this.split && (early?.splitOnly || early?.duration > 2.1)) early = null;
         }
         this.earlyDuration = early?.duration ?? 0;
         return this.window.render(true, target, early);

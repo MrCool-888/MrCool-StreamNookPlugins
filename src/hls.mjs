@@ -265,7 +265,7 @@ class LiveWindow {
         }
         if (playlist.segments.at(-1) !== overlap || playlist.ended || playlist.prefetchBoundary) return;
         const entry = this.parts.entries.get(this.earlySequence);
-        const hint = this.inProgress(playlist.hints, false, entry?.count === 4);
+        const hint = this.inProgress(playlist.hints, false, !!entry);
         if (entry && hint && !sameResource(entry.uri, hint.uri) &&
             await this.parts.matchesPrefix(hint.liveSequence, hint.uri)) playlist.verifiedHint = entry;
     }
@@ -338,21 +338,36 @@ class LiveWindow {
     // Twitch's first hint is being encoded now. The second is in the
     // future. Require an uninterrupted run of regular live video and both
     // consecutive hints before asking a whole-segment player to load early.
-    inProgress(hints = this.hints, boundary = this.prefetchBoundary, allowLong = false) {
+    inProgress(hints = this.hints, boundary = this.prefetchBoundary, allowSplit = false) {
         const last = this.window.at(-1);
         const previous = this.window.at(-2);
         const [hint, next] = hints;
         if (!previous || this.ended || boundary || this.pendingBoundary ||
             last.discontinuity || (previous.source !== last.source && !last.matchedOverlap) ||
             !previous.segment.verifiedLive || !last.segment.verifiedLive ||
-            (last.segment.duration > 2.1 && !(allowLong && !last.segment.map &&
-                last.segment.duration >= 3.95 && last.segment.duration <= 4.2)) || last.segment.duration < 0.9 ||
-            Math.abs(previous.segment.duration - last.segment.duration) > 0.1 ||
             hint?.liveSequence !== last.sequence + 1 || next?.liveSequence !== last.sequence + 2 ||
             !sameResource(hint.map, last.segment.map) || !sameResource(next.map, hint.map) ||
             sameResource(hint.uri, last.segment.uri) || sameResource(hint.uri, next.uri) ||
             new URL(hint.uri).origin !== new URL(last.segment.uri).origin) return null;
-        return { ...hint, duration: last.segment.duration };
+        const duration = last.segment.duration;
+        if (Math.abs(previous.segment.duration - duration) > 0.1) {
+            // One short final piece would otherwise disable early delivery
+            // twice, first when it arrives and again when it is the previous
+            // segment. Only reuse a proven split cadence on the same feed.
+            if (!allowSplit || last.segment.map || previous.discontinuity || previous.source !== last.source) return null;
+            const short = duration < previous.segment.duration ? last : previous;
+            const normal = short === last ? previous : last;
+            const entry = this.parts?.entries.get(short.sequence);
+            if (!entry || entry.cuts.length !== entry.count - 1 ||
+                short.segment.duration <= entry.cuts.at(-1) ||
+                Math.abs(normal.segment.duration - entry.duration) > 0.1) return null;
+            // This estimate is for the next hint only. The confirmed video
+            // retains its actual duration and original playlist numbering.
+            return { ...hint, duration: entry.duration, splitOnly: true };
+        }
+        if (duration < 0.9 || (duration > 2.1 && !(allowSplit && !last.segment.map &&
+            duration >= 3.95 && duration <= 4.2))) return null;
+        return { ...hint, duration };
     }
 
     // An ad may replace the primary in between two segment publications.
@@ -367,7 +382,7 @@ class LiveWindow {
         if (!edge?.verifiedLive || edge.discontinuity || edge.liveSequence !== this.lastLive ||
             (!sameResource(edge.uri, last.uri) && playlist.verifiedOverlap !== last) || !sameResource(edge.map, last.map) ||
             Math.abs(edge.duration - last.duration) > 0.02) return false;
-        const hint = this.inProgress(playlist.hints, false, entry.count === 4);
+        const hint = this.inProgress(playlist.hints, false, true);
         return !!hint && (sameResource(entry.uri, hint.uri) || playlist.verifiedHint === entry);
     }
 

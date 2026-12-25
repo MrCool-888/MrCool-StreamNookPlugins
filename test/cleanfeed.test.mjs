@@ -498,6 +498,67 @@ test('long TS segments refill progressively and a repeat at the tail catches the
     assert.equal(reads, 4);
 });
 
+for (const [duration, short, cuts] of [[4.167, 3.7, [0, 94500, 188100, 281700]], [2, 1.133, [0, 81000]]]) {
+    test('one short tail preserves both subsequent refills on a ' + duration + 's feed', async t => {
+        let now = 0;
+        t.mock.method(performance, 'now', () => now);
+        const list = last => withFutureHint(media(100, last, { duration }), last + 2)
+            .replace('#EXTINF:' + duration + ',live\n' + CDN + '/live/103.ts', '#EXTINF:' + short + ',live\n' + CDN + '/live/103.ts');
+        const feeds = { main: list(102) };
+        const updates = [];
+        const { load } = await relay(t, feeds, undefined, status => updates.push(status), {
+            getTargetLatency: () => 1,
+            readMedia: async function* () { yield Buffer.concat(cuts.map(packet)); },
+        });
+        const opening = await load();
+        const paths = opening.split('\n').filter(line => line.includes('/103/'));
+        assert.equal(paths.length, cuts.length);
+        for (const edge of [103, 104, 105]) {
+            now += 2000;
+            feeds.main = list(edge);
+            const result = await load();
+            assert.ok(result.includes('/' + (edge + 1) + '/0.ts'), 'next piece after ' + edge);
+            assert.equal(updates.at(-1).earlyDuration, duration);
+            const lines = result.split('\n');
+            const total = paths.reduce((sum, url) => sum + Number(lines[lines.indexOf(url) - 1].split(/[:,]/)[1]), 0);
+            assert.ok(Math.abs(total - short) < 0.0001, 'confirmed duration and piece URLs stay intact');
+        }
+    });
+}
+
+test('irregular video needs prior split evidence, clean hints and a successful next cut', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const ordinary = withFutureHint(media(100, 102), 104);
+    const shorter = withFutureHint(media(100, 103), 105)
+        .replace('#EXTINF:2,live\n' + CDN + '/live/103.ts', '#EXTINF:1.133,live\n' + CDN + '/live/103.ts');
+    const feeds = { main: shorter };
+    let probes = 0;
+    const { load, resolve } = await relay(t, feeds, undefined, undefined, {
+        getTargetLatency: () => 1,
+        readMedia: async function* (uri) {
+            if (uri.includes('/104.ts')) { probes++; yield packet(0); }
+            else yield Buffer.concat([packet(0), packet(81000)]);
+        },
+    });
+    assert.equal((await load()).match(/#EXTINF:/g).length, 4, 'cold start has no split history');
+    for (const text of [
+        shorter.replace('#EXT-X-TWITCH-PREFETCH:', '#EXT-X-PREFETCH-DISCONTINUITY\n#EXT-X-TWITCH-PREFETCH:'),
+        shorter.replace('#EXT-X-TWITCH-PREFETCH:', '#EXT-X-MAP:URI="new.mp4"\n#EXT-X-TWITCH-PREFETCH:'),
+        shorter.replace('/live/104.ts', '/adsquared/104.ts'),
+        shorter,
+    ]) {
+        feeds.main = ordinary;
+        const session = await resolve();
+        assert.match(await session.load(), /\/103\/1\.ts/);
+        now += 2000;
+        feeds.main = text;
+        const result = await session.load();
+        assert.doesNotMatch(result, /adsquared|\/104\/|#EXTINF:[^\n]*\n[^\n]*\/104\.ts/);
+        assert.equal(probes, text === shorter ? 1 : 0);
+    }
+});
+
 test('fresh matching backup evidence covers the second half of a long in-flight segment', async t => {
     let now = 0;
     t.mock.method(performance, 'now', () => now);
@@ -1433,5 +1494,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.7', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.8', hooks: [] }, {}, null, null]);
 });

@@ -8,12 +8,17 @@ const STATUS_TIMEOUT_MS = 8000;
 const TOGGLE_LABEL = 'Show ad status';
 const PLAYER_CONTAINER = '.video-player-container';
 const EARLY_MARGIN_SECS = 0.1;
-// A typical two-second segment now refills in ~0.85s and ~1.15s.
-// Cover the longer interval and a small amount of delivery jitter.
+// The opening two-second segment refills in ~0.85s and ~1.15s.
+// Keep this margin until the relay has seen enough safe cuts.
 const SPLIT_RESERVE_SECS = 1.38;
 // StreamNook controls rates from 1.0 through 1.05 on its playlist path.
 // Use one temporary rate outside that range so two controllers never alternate.
 const RECOVERY_RATE = 1.055;
+const RECOVERY_START_SECS = 1.75;
+const RECOVERY_FLOOR_SECS = 0.65;
+const REFILL_SAMPLE_MS = 4000;
+// At 1.055x this covers a lost four-second segment plus delivery jitter.
+const RECOVERY_LIMIT_SECS = 120;
 const PUBLISHED_RESERVE_SECS = 2.2;
 const INITIAL_SEEK_TOLERANCE_SECS = 0.25;
 const LEGACY_TITLE = 'Ad-free via plugin';
@@ -194,7 +199,7 @@ function mountBadge(isBlocking) {
     };
 }
 
-export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDuration = () => 0, isSplit = () => false) {
+export function mountLiveStart(isServing, getTarget, log = () => {}, getSegmentDuration = () => 0, isSplit = () => false) {
     const sources = new WeakMap();
     let recovery;
     const playerSelector = PLAYER_CONTAINER + ' video';
@@ -226,7 +231,10 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
 
     function cancel({ target }) {
         const source = sources.get(target);
-        if (source?.started) source.followLive = false;
+        if (source?.started) {
+            source.followLive = false;
+            source.waitingAt = undefined;
+        }
         if (recovery?.video === target) {
             releaseRate();
             recovery = undefined;
@@ -237,26 +245,35 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
         const source = sources.get(video);
         if (!source?.followLive || video.seeking || video.paused || !isServing() ||
             source !== sourceFor(video) || document.hidden) return;
+        source.waitingAt ??= performance.now();
+        // Once split refills have started, use the measured interruption
+        // instead of treating the refill after a stall as startup delay.
+        if (source.measureUntil !== undefined) source.measureRefills = false;
         if (recovery?.video === video) {
             releaseRate();
             return;
         }
         if (video.playbackRate !== 1) return;
         releaseRate();
-        recovery = { video, source, at: performance.now(), time: video.currentTime };
+        recovery = { video, source, at: performance.now(), time: video.currentTime, surplus: 0 };
     }
 
     // Recover only the time lost while waiting or opening. Compare wall and
     // media time so any catch-up already done by the player also counts.
     function recover({ target: video }) {
-        if (!recovery || recovery.video !== video) return;
-        const { source, at, time, ownsRate } = recovery;
-        const elapsed = (performance.now() - at) / 1000;
-        const lost = elapsed - (video.currentTime - time);
+        const source = sources.get(video);
+        if (recovery?.video !== video && !(source?.followLive && source.measureRefills)) return;
+        if (recovery && recovery.source !== source) {
+            releaseRate();
+            recovery = undefined;
+            return;
+        }
+        const now = performance.now();
+        const ownsRate = recovery?.ownsRate;
         if (source !== sourceFor(video) || !isServing() || getTarget() !== source.target ||
             video.paused || video.seeking || video.ended || document.hidden || !isLive(video) ||
-            elapsed > 65 || (ownsRate ? video.playbackRate !== RECOVERY_RATE : video.playbackRate !== 1) ||
-            (video.readyState >= 3 && lost < (ownsRate ? 0.12 : 0.25))) {
+            (ownsRate ? video.playbackRate !== RECOVERY_RATE : video.playbackRate !== 1)) {
+            source.measureRefills = false;
             releaseRate();
             recovery = undefined;
             return;
@@ -264,10 +281,29 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
         const b = video.buffered;
         const i = b.length - 1;
         const ahead = i >= 0 && b.start(i) <= video.currentTime ? b.end(i) - video.currentTime : 0;
+        // Whole-segment starts and late bursts can add delay before
+        // early delivery settles. Count a stall during opening only once.
+        if (source.measureRefills && isSplit() && video.readyState >= 3) {
+            source.measureUntil ??= now + REFILL_SAMPLE_MS;
+            if (now > source.measureUntil) source.measureRefills = false;
+            else if (ahead >= RECOVERY_START_SECS) {
+                recovery ??= { video, source, at: now, time: video.currentTime, surplus: 0 };
+                const drift = (now - recovery.at) / 1000 - (video.currentTime - recovery.time);
+                recovery.surplus = Math.max(recovery.surplus, ahead - SPLIT_RESERVE_SECS - drift);
+            }
+        }
+        if (!recovery) return;
+        const elapsed = (now - recovery.at) / 1000;
+        const lost = recovery.surplus + elapsed - (video.currentTime - recovery.time);
+        if (elapsed > RECOVERY_LIMIT_SECS || (video.readyState >= 3 && lost < (ownsRate ? 0.12 : 0.25))) {
+            releaseRate();
+            recovery = undefined;
+            return;
+        }
         // A handoff can temporarily withdraw early delivery. Preserve the
         // measured delay but never drain the buffer during that transition.
-        if (!isSplit() || video.readyState < 3 || ahead < 0.65) releaseRate();
-        else if (!ownsRate && ahead >= 1.75) {
+        if (!isSplit() || video.readyState < 3 || ahead < RECOVERY_FLOOR_SECS) releaseRate();
+        else if (!ownsRate && ahead >= RECOVERY_START_SECS) {
             video.playbackRate = RECOVERY_RATE;
             recovery.ownsRate = true;
         }
@@ -285,9 +321,15 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
         if (last < 0) return;
         const end = buffer.end(last);
         const ahead = end - video.currentTime;
-        const early = getEarlyDuration();
-        const reserve = early ? early + EARLY_MARGIN_SECS : PUBLISHED_RESERVE_SECS;
-        const partial = early && isSplit() && target <= 2;
+        const duration = getSegmentDuration();
+        const partial = duration && isSplit() && target <= 2;
+        let reserve = duration ? duration + EARLY_MARGIN_SECS : PUBLISHED_RESERVE_SECS;
+        if (!partial && duration > 3) {
+            // A four-second stream without hints cannot reload in 2.2 s.
+            // Stay inside the first buffered range and preserve larger targets.
+            if (end - buffer.start(last) < 3) return;
+            reserve = target <= 2 ? Math.min(reserve, end - buffer.start(last) - 0.04) : PUBLISHED_RESERVE_SECS;
+        }
         const position = end - (partial ? SPLIT_RESERVE_SECS : Math.max(target, reserve));
         const movement = video.currentTime - position;
         // Only adjust the host's automatic initial placement, before playback.
@@ -297,7 +339,10 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
             (partial ? Math.abs(movement) : movement) < 0.05) return;
         try {
             video.currentTime = position;
-            if (partial) source.target = target;
+            if (target <= 2) {
+                source.target = target;
+                source.measureRefills = true;
+            }
         }
         catch { log('Could not set the initial live buffer'); }
     }
@@ -313,18 +358,22 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getEarlyDur
             const video = event.target;
             const source = sourceFor(video);
             if (!source) return;
-            if (source.started) return recover(event);
+            if (source.started) {
+                if (source.waitingAt !== undefined) {
+                    const seconds = (performance.now() - source.waitingAt) / 1000;
+                    source.waitingAt = undefined;
+                    if (seconds >= 0.25) log('Playback resumed after ' + seconds.toFixed(2) + 's with ' +
+                        (isSplit() ? 'split' : 'whole-segment') + ' delivery');
+                }
+                return recover(event);
+            }
             source.done = true;
             source.started = true;
             if (!isServing() || !isLive(video) || !video.buffered.length) return;
             source.followLive = !!source.target;
             const ahead = video.buffered.end(video.buffered.length - 1) - video.currentTime;
-            // Another piece can land between the initial seek and first
-            // frame. Recover that surplus gradually without a second seek.
-            if (source.followLive && getEarlyDuration() > 3 && ahead > SPLIT_RESERVE_SECS + 0.8) {
-                waiting(event);
-                if (recovery?.video === video) recovery.at -= (ahead - SPLIT_RESERVE_SECS) * 1000;
-            }
+            // A burst can land just after the first frame as well as before it.
+            if (source.followLive && isSplit()) recover(event);
             log('Live playback started with ' + ahead.toFixed(2) + 's buffered ahead');
         },
         pause: event => { stop(event); cancel(event); },
@@ -381,7 +430,7 @@ export function activate(api) {
     const eventDisposers = new Set();
     let refreshId = 0;
     let startupTarget = null;
-    let earlyDuration = 0;
+    let segmentDuration = 0;
     let split = false;
     let startupDiagnostics = false;
     const isServing = () => state.serving && state.provider === api.pluginId && state.runtime === 'on';
@@ -391,7 +440,7 @@ export function activate(api) {
         if (startupDiagnostics) {
             void window.__TAURI_INTERNALS__.invoke('log_frontend_diag', { message: '[CleanFeed] ' + message }).catch(() => {});
         }
-    }, () => earlyDuration, () => split);
+    }, () => segmentDuration, () => split);
     const latency = watchPlayerLatency(api, (target, startsAtLive, diagnostics) => {
         startupTarget = startsAtLive ? target : null;
         startupDiagnostics = diagnostics;
@@ -464,9 +513,9 @@ export function activate(api) {
         if (payload.slot === PLAYBACK_SLOT) {
             window.clearTimeout(playbackExpiration);
             const serving = payload.value?.serving === true;
-            const duration = payload.value?.earlyDuration;
-            earlyDuration = serving && Number.isFinite(duration) && duration >= 0.9 &&
-                (duration <= 2.1 || (payload.value?.split === true && duration >= 3.95 && duration <= 4.2)) ? duration : 0;
+            const duration = payload.value?.earlyDuration ?? payload.value?.wholeDuration;
+            segmentDuration = serving && Number.isFinite(duration) && duration >= 0.9 &&
+                (duration <= 2.1 || (duration >= 3.95 && duration <= 4.2)) ? duration : 0;
             split = serving && payload.value?.split === true;
             update({ serving });
             const handoff = payload.value?.handoff;
@@ -506,7 +555,7 @@ export function activate(api) {
         const { enabled } = useStatus();
         return h(SettingsRow, {
             label: TOGGLE_LABEL,
-            description: 'Show CleanFeed at the left edge of the player�s top-right controls.',
+            description: 'Show CleanFeed at the left edge of the player’s top-right controls.',
         }, h(Toggle, { enabled, ariaLabel: TOGGLE_LABEL, onChange: toggle }));
     });
     api.ui.registerOverlay({

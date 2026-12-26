@@ -28,19 +28,13 @@ Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook. 
 
 CleanFeed sets StreamNook’s **Target latency** to **1.0 s** the first time it initializes this setting. Later changes in **Settings → Player → Latency & Buffering** are kept. The target controls how much video is buffered ahead of playback. Total delay also depends on Twitch’s publishing schedule, the player and your connection.
 
-CleanFeed 2.1.8 fixes a cause of back-to-back pauses on Windows. If one live segment ends early, CleanFeed can keep delivering the next two segments in small pieces without increasing the startup buffer. This works on supported two-second and four-second streams.
+CleanFeed 2.1.9 on Windows keeps video available through short segments and brief playlist delays. On supported streams, it can deliver two-second segments in three pieces and four-second segments in six. It switches to these shorter refills only after finding enough safe video boundaries. When a two-second segment runs long, CleanFeed can send the extra video in a fourth piece without waiting for another full segment.
 
-CleanFeed keeps a full-quality backup playing when the main feed returns from an ad but still lacks early video. If playback stalls during the switch, CleanFeed remembers the lost time and catches up once early video and enough buffer return.
+With one stream open and **Target latency** set between **1 and 2 seconds**, CleanFeed can fetch video while Twitch is still encoding it. When it can split that video, CleanFeed aims to keep about 1.38 seconds buffered at startup. It sets the starting position before the first frame. A target above 2 seconds keeps whole-segment playback.
 
-CleanFeed delivers supported four-second Twitch segments in roughly one-second pieces on Windows. When Twitch repeats a playlist, CleanFeed checks for new video as the current piece finishes. If a break shortens the segment, only pieces that have started arriving are listed.
+If a four-second stream opens without early video, CleanFeed keeps up to one full segment plus a small margin to cover the first reload. Once early video arrives, CleanFeed can temporarily play at 1.055× to recover the extra delay or time lost to a stall. It slows back down when the buffer runs low and leaves manual pauses, seeks and speed changes alone. Recovery never jumps the playhead forward.
 
-With one stream open and **Target latency** set between **1 and 2 seconds**, CleanFeed starts fetching the opening video while it prepares the playlist. If a preroll begins a few seconds later, it can keep delivering video early when the backup confirms the same live segment.
-
-On supported Twitch broadcasts, CleanFeed sets the starting position before the first frame. If buffering leaves playback behind, CleanFeed can temporarily play at 1.055× to recover lost time without jumping forward. It stops when the buffer runs low or you pause, seek or change speed.
-
-With this mode active, CleanFeed keeps about 1.38 seconds of video ahead at startup. A target above 2 seconds keeps whole-segment playback. The saved setting stays unchanged. Channels without early downloads, unsupported formats and slow responses use the whole-segment path. Actual delay varies by channel and connection.
-
-Around ad breaks, stream changes or missing download hints, CleanFeed uses confirmed video. It also prepares a backup playlist in parallel so an ad break can switch to a clean feed sooner. This approach was inspired by [AdParry](https://github.com/adparry/adparry/blob/main/extension/src/worker-hook.js).
+CleanFeed prepares a backup playlist in parallel, an approach inspired by [AdParry](https://github.com/adparry/adparry/blob/main/extension/src/worker-hook.js). If the main feed stops listing early video, a full-quality backup can supply the missing download hint when the two feeds match. If no compatible feed offers early video, CleanFeed waits for confirmed segments. This can still cause buffering or extra delay.
 
 For Marketplace upgrades, choose **Update** on the **Installed** entry when the new version is available. Reopen any Twitch stream that was already playing.
 
@@ -77,7 +71,7 @@ The engine keeps backup video within the selected codec and container so the pla
 
 CleanFeed also checks the media clock when switching profiles, following the recovery changes in [PlugPlayStudio Twitch Adblock v2.1.1](https://github.com/PlugPlayStudio/twitch-adblock/releases/tag/v2.1.1). It can request the first 64 KiB of a segment or initialization file directly from Twitch. If the clocks disagree or repeated backup deliveries leave the player stuck, it temporarily skips that profile and looks for another clean feed.
 
-On Windows, CleanFeed uses StreamNook’s `playback.resolve` hook and gives each rendition a local playlist URL. For early delivery, CleanFeed fetches video directly from Twitch, separates it at an existing media boundary and serves both pieces over the local connection. At tight latency targets it also serves confirmed two-second segments and their initialization files locally, so the player can start without opening another connection to Twitch. If that download fails, the player can request the confirmed file directly. CleanFeed caches up to four media files in memory and saves no video to disk.
+On Windows, CleanFeed uses StreamNook’s `playback.resolve` hook and gives each rendition a local playlist URL. For early delivery, CleanFeed fetches video directly from Twitch, separates it at existing media boundaries and serves the pieces over the local connection. At tight latency targets it also serves confirmed two-second segments and their initialization files locally, so the player can start without opening another connection to Twitch. If that download fails, the player can request the confirmed file directly. CleanFeed caches up to four media files in memory and saves no video to disk.
 
 On Android, StreamNook supplies the player’s playlists through its plugin API. The Android player downloads video directly from Twitch. Starting with Android Plugin Preview 1.0.15, the player moves back toward your chosen live delay after a stall when new segments arrive. [StreamNook playback hooks](https://docs.streamnook.app/api-hooks)
 

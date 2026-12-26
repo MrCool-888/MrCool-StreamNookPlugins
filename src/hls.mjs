@@ -351,19 +351,47 @@ class LiveWindow {
             new URL(hint.uri).origin !== new URL(last.segment.uri).origin) return null;
         const duration = last.segment.duration;
         if (Math.abs(previous.segment.duration - duration) > 0.1) {
-            // One short final piece would otherwise disable early delivery
+            // One irregular segment would otherwise disable early delivery
             // twice, first when it arrives and again when it is the previous
-            // segment. Only reuse a proven split cadence on the same feed.
-            if (!allowSplit || last.segment.map || previous.discontinuity || previous.source !== last.source) return null;
+            // segment. The overlap check above also covers a return to the
+            // primary when both profiles confirm the preceding video.
+            if (!allowSplit || last.segment.map || previous.discontinuity) return null;
             const short = duration < previous.segment.duration ? last : previous;
-            const normal = short === last ? previous : last;
-            const entry = this.parts?.entries.get(short.sequence);
-            if (!entry || entry.cuts.length !== entry.count - 1 ||
-                short.segment.duration <= entry.cuts.at(-1) ||
-                Math.abs(normal.segment.duration - entry.duration) > 0.1) return null;
+            const long = short === last ? previous : last;
+            const entries = this.parts?.entries;
+            // Twitch can extend a segment. A 2.85 s segment
+            // on a 2 s feed still has the expected cuts. Only estimate the
+            // next split when both the probe and its neighbor agree.
+            const longer = entries?.get(long.sequence);
+            if (longer && longer.duration <= 2.05 && longer.cuts.length >= longer.count - 1 &&
+                Math.abs(short.segment.duration - longer.duration) <= 0.1 &&
+                long.segment.duration <= longer.duration + 1 && long.segment.duration > longer.cuts.at(-1)) {
+                return { ...hint, duration: longer.duration, splitOnly: true };
+            }
+            const entry = entries?.get(short.sequence);
+            let cadence = entry?.duration;
+            if (entry) {
+                // The confirmed EXTINF can arrive just before the last
+                // bytes. It must cover every boundary already published.
+                if (short.segment.duration <= entry.cuts.at(-1)) return null;
+            } else {
+                // A segment ending before the very first cut has no pieces.
+                // Require a successful split immediately before that probe,
+                // with the same continuity check even on the next reload.
+                // A segment ending exactly at the cut has no packet after it.
+                const prior = this.window.at(short === last ? -2 : -3);
+                const proof = prior && entries?.get(prior.sequence);
+                if (!proof || !entries.has(short.sequence) || prior.discontinuity || short.discontinuity ||
+                    (prior.source !== short.source && !short.matchedOverlap) ||
+                    !prior.segment.verifiedLive || prior.segment.map || proof.cuts.length !== proof.count - 1 ||
+                    Math.abs(prior.segment.duration - proof.duration) > 0.1 ||
+                    short.segment.duration > proof.cuts[0]) return null;
+                cadence = proof.duration;
+            }
+            if (Math.abs(long.segment.duration - cadence) > 0.1) return null;
             // This estimate is for the next hint only. The confirmed video
             // retains its actual duration and original playlist numbering.
-            return { ...hint, duration: entry.duration, splitOnly: true };
+            return { ...hint, duration: cadence, splitOnly: true };
         }
         if (duration < 0.9 || (duration > 2.1 && !(allowSplit && !last.segment.map &&
             duration >= 3.95 && duration <= 4.2))) return null;
@@ -384,6 +412,22 @@ class LiveWindow {
             Math.abs(edge.duration - last.duration) > 0.02) return false;
         const hint = this.inProgress(playlist.hints, false, true);
         return !!hint && (sameResource(entry.uri, hint.uri) || playlist.verifiedHint === entry);
+    }
+
+    // A standby may still list the early URLs when the host temporarily
+    // omits them. Borrow only the hint, never the standby's timeline.
+    standbyHint(playlist) {
+        const edge = playlist.segments.at(-1);
+        const last = this.window.at(-1)?.segment;
+        if (!last || this.hints.length || this.prefetchBoundary || playlist.ads || playlist.ended ||
+            playlist.prefetchBoundary || !edge?.verifiedLive || edge.discontinuity || edge.map || last.map ||
+            edge.liveSequence !== last.liveSequence || edge.date < 0 || edge.date !== last.date ||
+            edge.duration !== last.duration || !sameResource(edge.uri, last.uri)) return null;
+        const hint = this.inProgress(playlist.hints, false, true);
+        if (!hint) return null;
+        const pending = this.parts?.entries.get(hint.liveSequence);
+        if (pending && !sameResource(pending.uri, hint.uri)) return null;
+        return { ...hint, splitOnly: true };
     }
 
     render(withHints, targetLatency, early = null) {

@@ -28,6 +28,7 @@ async function startPlaybackServer({
     let servingSolo = null;
     let lastHandoff;
     let lastEarlyDuration = 0;
+    let lastWholeDuration = 0;
     let lastSplit = false;
     let lastPlaybackAt = -Infinity;
 
@@ -51,10 +52,16 @@ async function startPlaybackServer({
         const handoff = handoffId(session);
         const lane = session?.lanes.get(session.activeLane);
         const earlyDuration = lane?.earlyDuration ?? 0;
+        const last = lane?.window.window.at(-1)?.segment;
+        const wholeDuration = !earlyDuration && lane?.loadEarly && last?.verifiedLive &&
+            last.duration >= 3.95 && last.duration <= 4.2 &&
+            !lane.window.parts?.entries.get(last.liveSequence) ? last.duration : 0;
         const split = !!lane?.split;
-        if (sid === servingSolo && lastHandoff === handoff && lastEarlyDuration === earlyDuration && lastSplit === split &&
+        if (sid === servingSolo && lastHandoff === handoff && lastEarlyDuration === earlyDuration &&
+            lastWholeDuration === wholeDuration && lastSplit === split &&
             (sid === null || now - lastPlaybackAt < 2000)) return;
         lastEarlyDuration = earlyDuration;
+        lastWholeDuration = wholeDuration;
         lastSplit = split;
         lastHandoff = handoff;
         servingSolo = sid;
@@ -62,6 +69,7 @@ async function startPlaybackServer({
         const status = { serving: sid !== null };
         if (handoff) status.handoff = handoff;
         if (earlyDuration) status.earlyDuration = earlyDuration;
+        if (wholeDuration) status.wholeDuration = wholeDuration;
         if (split) status.split = true;
         onPlaybackStatus(status);
     }
@@ -83,7 +91,7 @@ async function startPlaybackServer({
     const server = createServer(async (request, response) => {
         try {
             const path = request.url.split('?')[0];
-            const part = /^\/([a-f0-9-]{36})\/(\d{1,2})\/(\d+)\/([0-3]\.ts|whole\.ts|init\.mp4)$/.exec(path);
+            const part = /^\/([a-f0-9-]{36})\/(\d{1,2})\/(\d+)\/([0-5]\.ts|whole\.ts|init\.mp4)$/.exec(path);
             if (part && request.method === 'GET' && request.headers.host === authority) {
                 const parts = sessions.get(part[1])?.lanes.get(Number(part[2]))?.window.parts;
                 const sn = Number(part[3]);

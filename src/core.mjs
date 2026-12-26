@@ -13,6 +13,8 @@ const STARTUP_BACKUP_BUDGET = 1300;
 const STARTUP_SAMPLE_MAX_AGE = 400;
 const EDGE_RECHECK_DELAY = 180;
 const EDGE_RECHECK_TIMEOUT = 250;
+const SPLIT_PLAYLIST_TIMEOUT = 500;
+const MISSING_HINT_RECHECK = 1000;
 const PROFILE_GRACE = 30;
 const SAME_EDGE_MS = 250;
 const SITE_CHECK_INTERVAL = 2000;
@@ -102,6 +104,7 @@ class MediaLane {
             const candidate = await this.readVariant(feed, context, master, variant);
             if (this.session.signal.aborted) return null;
             if (main || this.advances(candidate) || this.confirmsSplit(candidate) ||
+                (this.window.parts && candidate && fullQuality(variant, this.target) && this.window.standbyHint(candidate.playlist)) ||
                 (this.window.parts && variant.uri === this.lastVariant && this.usable(candidate, performance.now()))) {
                 sample = candidate;
                 break;
@@ -171,7 +174,7 @@ class MediaLane {
         const now = performance.now();
         // The backup evidence must be fresh, but a four-second segment
         // can still be in flight well after the two-second sample limit.
-        const duration = this.window.window.at(-1)?.segment.duration ?? 0;
+        const duration = this.earlyDuration || this.window.window.at(-1)?.segment.duration || 0;
         return sample?.edge && sample.context !== this.window.source &&
             now - sample.at <= STARTUP_SAMPLE_MAX_AGE && now - this.lastAdvanceAt < Math.max(SAMPLE_MAX_AGE, duration * 1000) &&
             !(now < this.feeds.get(sample.context)?.retryAt) && this.window.confirmsSplit(sample.playlist);
@@ -207,10 +210,52 @@ class MediaLane {
         return null;
     }
 
+    async standbyHint() {
+        const feed = this.feeds.get('embed') ?? this.feeds.get('popout');
+        // A recheck can put the primary one sequence ahead of the last
+        // standby read. A player already consuming parts needs that *new*
+        // edge before its next refill. Keep the shorter cold-start budget.
+        const edge = this.window.lastLive;
+        const playing = this.window.parts.entries.get(edge)?.headServed;
+        const behind = feed.sample?.edge?.liveSequence < edge;
+        const sample = await Promise.race([this.refresh(feed, playing && behind ? 0 : 200),
+            wait(playing ? STARTUP_SAMPLE_MAX_AGE : 120)]);
+        if (!sample || performance.now() - sample.at > STARTUP_SAMPLE_MAX_AGE ||
+            !fullQuality(sample.variant, this.target)) return null;
+        return this.window.standbyHint(sample.playlist);
+    }
+
+    // A repeated playlist costs another half target duration in hls.js.
+    // Use the in-flight piece as the publication clock, including when
+    // a clean standby has just confirmed it during a midroll.
+    async recheckSplit(sample) {
+        const parts = this.window.parts;
+        const sn = this.window.earlySequence;
+        const entry = parts.entries.get(sn);
+        const budget = entry?.opening && entry.listed === 2 ? 2250 : 1350;
+        const piece = await Promise.race([parts.waitForPiece(sn), wait(budget)]);
+        if (!piece) return;
+        if (piece === 'advanced' && (this.usable(sample, performance.now()) || this.confirmsSplit(sample))) return sample;
+        const feed = this.feeds.get(sample.context);
+        for (let i = 0; i < 3 && !this.session.signal.aborted; i++) {
+            if (i) await wait(100);
+            const fresh = await Promise.race([this.refresh(feed, 0), wait(SPLIT_PLAYLIST_TIMEOUT)]);
+            if (piece === 'advanced' || !fresh || fresh.playlist.ads || fresh.playlist.ended || this.advances(fresh)) return fresh;
+            sample = fresh;
+        }
+        return sample;
+    }
+
     async publish(sample) {
-        this.earlyDuration = 0;
-        this.split = false;
         if (this.session.signal.aborted) return null;
+        if (this.split && this.confirmsSplit(sample)) {
+            const next = await this.recheckSplit(sample);
+            // A URL match before the wait cannot vouch for a stale or
+            // newly ad-filled playlist. Revalidate before switching clocks.
+            if (next !== undefined || !this.confirmsSplit(sample)) {
+                sample = this.advances(next) || this.confirmsSplit(next) ? next : await this.findBackup();
+            }
+        }
         // Try a different clean profile in this same reload on a clock mismatch.
         for (let attempt = 0; sample && attempt < 2; attempt++) {
             const rejected = await this.checkSwitches(sample);
@@ -219,12 +264,14 @@ class MediaLane {
             this.coolDown(rejected);
             sample = attempt === 0 ? await this.findBackup() : null;
         }
-        if (!sample) return this.window.render(false);
-        const before = this.window.lastLive;
-        const source = this.window.source;
         // A repeat can vouch for an outstanding split. Switch clocks and
         // ownership only when the backup actually supplies a new segment.
         const repeat = this.confirmsSplit(sample);
+        this.earlyDuration = 0;
+        this.split = false;
+        if (!sample) return this.window.render(false);
+        const before = this.window.lastLive;
+        const source = this.window.source;
         if (!this.window.accept(sample.playlist, repeat ? source : sample.context)) return this.window.render(false);
         if (this.window.lastLive !== before) {
             const variant = sample.playlist.segments.at(-1).variant ?? sample.variant.uri;
@@ -239,9 +286,16 @@ class MediaLane {
         }
         const target = this.getTargetLatency?.();
         const tight = Number.isFinite(target) && target > 0 && target <= 2;
-        let early = this.loadEarly && !sample.stitched && performance.now() - sample.at < SAMPLE_MAX_AGE
-            ? this.window.inProgress(undefined, undefined, tight && !!this.window.parts) : null;
+        const fresh = this.loadEarly && !sample.stitched && performance.now() - sample.at < SAMPLE_MAX_AGE;
+        let early = fresh ? this.window.inProgress(undefined, undefined, tight && !!this.window.parts) : null;
         if (this.window.parts) {
+            if (fresh && tight && sample.context === 'main' && !this.window.hints.length &&
+                !this.window.prefetchBoundary && !this.window.ended && !this.window.pendingBoundary) {
+                early = await this.standbyHint();
+            }
+            if (tight && early && await this.window.parts.splitConfirmed(this.window.window.at(-1))) {
+                early = null;
+            }
             this.split = await this.window.parts.prepare(this.window, early, tight);
             if (this.session.signal.aborted) return null;
             if (!this.split && (early?.splitOnly || early?.duration > 2.1)) early = null;
@@ -421,24 +475,11 @@ class MediaLane {
             performance.now() - prepared.at <= STARTUP_SAMPLE_MAX_AGE) return this.publish(prepared);
         const canHandoff = sample => this.advances(sample) &&
             (sample.context === this.window.source || fullQuality(sample.variant, this.target));
-        // A repeated playlist costs another half target duration in hls.js.
-        // Once the player is reading the final piece, use its completion as
-        // the publication clock. This also works when we joined mid-segment.
         const recheck = async sample => {
             if (!checkSite || !this.split || sample?.context !== this.window.source ||
                 sample.playlist.ended || sample.playlist.ads || sample.edge?.liveSequence !== this.window.lastLive ||
-                !isOneSegmentTarget(this.getTargetLatency?.(), sample.edge.duration)) return;
-            const piece = await Promise.race([this.window.parts.waitForPiece(this.window.earlySequence), wait(1100)]);
-            if (piece === 'advanced') return sample;
-            if (piece !== 'complete') return;
-            const feed = this.feeds.get(sample.context);
-            for (let i = 0; i < 3 && !this.session.signal.aborted; i++) {
-                if (i) await wait(100);
-                const fresh = await Promise.race([this.refresh(feed, 0), wait(EDGE_RECHECK_TIMEOUT)]);
-                if (!fresh || fresh.playlist.ads || fresh.playlist.ended || this.advances(fresh)) return fresh;
-                sample = fresh;
-            }
-            return sample;
+                !isOneSegmentTarget(this.getTargetLatency?.(), this.earlyDuration || sample.edge.duration)) return;
+            return this.recheckSplit(sample);
         };
         // If both the primary and standby hang, don't wait for their network
         // timeouts before trying the other profiles. A late primary can still win.
@@ -447,6 +488,13 @@ class MediaLane {
             if (canHandoff(warm.sample)) return this.publish(warm.sample);
             const backup = this.findBackup();
             primary = await Promise.race([main, backup]);
+            // An empty backup search can finish before a healthy but slow
+            // playlist. Retracting its in-flight pieces gives pending reads
+            // a 404 and moves the player backwards. Keep racing the primary
+            // briefly, without delaying any usable backup or reusing hints.
+            if (!primary && this.split && mainFeed.pending) {
+                primary = await Promise.race([main, wait(SPLIT_PLAYLIST_TIMEOUT - HANDOFF_BUDGET)]);
+            }
             if (!this.usable(primary, performance.now())) {
                 const candidate = await backup;
                 return this.publish(this.advances(mainFeed.sample) ? mainFeed.sample : candidate);
@@ -471,7 +519,7 @@ class MediaLane {
                     current = await recheck(current) ?? current;
                 }
                 if (continuous(current)) {
-                    const due = this.lastAdvanceAt + tail.duration * 1000 + EDGE_RECHECK_TIMEOUT;
+                    const due = this.lastAdvanceAt + (this.earlyDuration || tail.duration) * 1000 + EDGE_RECHECK_TIMEOUT;
                     if (current.edge.liveSequence >= primary.edge.liveSequence ||
                         (inFlight(current) && performance.now() < due)) return this.publish(current);
                 }
@@ -479,22 +527,30 @@ class MediaLane {
             if (!tail || primary.edge.liveSequence !== tail.liveSequence || primary.playlist.ended) return this.publish(primary);
 
             const age = now - this.lastAdvanceAt;
-            const segmentTime = tail.duration * 1000;
+            const segmentTime = (this.earlyDuration || tail.duration) * 1000;
             if (age >= segmentTime && canHandoff(warm.sample)) return this.publish(warm.sample);
             const next = await recheck(primary);
             if (next?.playlist.ads) return this.publish(await this.findBackup());
             if (this.usable(next, performance.now())) return this.publish(next);
             const target = this.getTargetLatency?.();
-            if (checkSite && isOneSegmentTarget(target, tail.duration) &&
-                age >= segmentTime - EDGE_RECHECK_TIMEOUT) {
+            // After the player consumes a split segment, a missing hint
+            // leaves no new video until the next full publication. Avoid
+            // an extra one- or two-second reload on top of that outage.
+            const missing = !this.split && !primary.playlist.hints.length && !primary.playlist.prefetchBoundary &&
+                this.window.parts?.entries.get(tail.liveSequence)?.headServed;
+            const recheckWindow = missing ? MISSING_HINT_RECHECK : EDGE_RECHECK_TIMEOUT;
+            if (checkSite && isOneSegmentTarget(target, this.earlyDuration || tail.duration) &&
+                age >= segmentTime - recheckWindow) {
                 // A normal reload that lands just before publication can cost
                 // the rest of a one-segment buffer. Check once before sending
                 // the same edge back and making the player wait another cycle.
-                const delay = Math.min(EDGE_RECHECK_DELAY, Math.max(0, segmentTime - age));
+                if (missing && canHandoff(warm.sample)) return this.publish(warm.sample);
+                const delay = Math.min(missing ? recheckWindow : EDGE_RECHECK_DELAY, Math.max(0, segmentTime - age));
                 if (delay) await wait(delay);
                 if (canHandoff(warm.sample)) return this.publish(warm.sample);
                 const feed = this.feeds.get(primary.context);
-                const fresh = await Promise.race([this.refresh(feed, 0), wait(EDGE_RECHECK_TIMEOUT)]);
+                const fresh = await Promise.race([this.refresh(feed, 0),
+                    wait(this.split ? SPLIT_PLAYLIST_TIMEOUT : EDGE_RECHECK_TIMEOUT)]);
                 if (fresh?.playlist.ads) return this.publish(await this.findBackup());
                 if (this.usable(fresh, performance.now())) return this.publish(fresh);
                 return this.publish(null);
@@ -513,7 +569,7 @@ class MediaLane {
             const current = await Promise.race([warming, wait(HANDOFF_BUDGET)]);
             if (this.confirmsSplit(current) || canHandoff(current)) return this.publish(current);
             if (activeBackup && this.usable(current, performance.now()) && current.variant.uri === this.lastVariant &&
-                performance.now() - this.lastAdvanceAt < current.edge.duration * 1000) {
+                performance.now() - this.lastAdvanceAt < (this.earlyDuration || current.edge.duration) * 1000) {
                 const next = await recheck(current);
                 if (this.usable(next, performance.now())) return this.publish(next);
                 if (!next?.playlist.ads) return this.publish(current);

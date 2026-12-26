@@ -5,6 +5,13 @@ import { mp4Init, mp4Timestamp, tsTimestamp } from './media-clock.mjs';
 const MAX_BYTES = 8 * 1024 * 1024;
 const CACHE_LIMIT = 4;
 const PROBE_MS = 1400;
+const CONFIRMED_PROBE_MS = 200;
+
+function splittable(segment) {
+    return (segment.duration >= 1.95 && segment.duration <= 2.05) ||
+        (!segment.map && segment.duration >= 3.95 && segment.duration <= 4.2);
+}
+
 function fail() { throw new Error('Unsupported media fragment'); }
 
 export async function openMedia(uri, signal) {
@@ -33,6 +40,7 @@ export class Boundary {
     constructor(init) {
         this.init = init;
         this.offset = 0;
+        this.units = 0;
     }
 
     scan(data, minimum = 0.81, maximum = 0.97) {
@@ -64,11 +72,14 @@ export class Boundary {
                 timestamp = tsTimestamp(data.subarray(i, i + 188));
             }
             if (!Number.isFinite(timestamp)) continue;
+            this.units++;
             this.start ??= timestamp;
             const elapsed = timestamp - this.start;
             // Keep the first piece short enough that the host's 3 s gate
             // opens on the second piece of a normal two-second segment.
-            if (elapsed > maximum) fail();
+            // A timestamp can skip a planned cut on a sparse feed. Distinguish
+            // that case from a partial read or an invalid transport packet.
+            if (elapsed > maximum) return null;
             if (elapsed >= minimum) return { offset: i, seconds: Number(elapsed.toFixed(5)) };
         }
     }
@@ -91,12 +102,26 @@ async function download(entry, signal, open, ready) {
         data.set(bytes, length);
         length = end;
         while (index < (entry.finalCount ?? ready.length) - 1) {
-            const target = entry.duration * (index + 1) / ready.length;
+            // Some two-second segments run long. Wait for a real access
+            // unit past the usual ending before splitting the extra tail.
+            const target = index === entry.count - 1 ? entry.duration + 0.12 :
+                entry.duration * (index + 1) / entry.count;
             const cut = ready.length === 2 ? parser.scan(data.subarray(0, length)) :
                 parser.scan(data.subarray(0, length), target - 0.02, target + 0.16);
+            if (cut === null) {
+                // Keep a head the player has already received. Serve the
+                // remaining bytes together, without moving any existing cut.
+                if (!index || index < entry.cuts.length) fail();
+                entry.frequentCuts = false;
+                entry.finalCount = index + 1;
+                break;
+            }
             if (!cut) break;
             // Refetches must reproduce every boundary already served.
             if (entry.cuts[index] && entry.cuts[index] !== cut.seconds) fail();
+            // Only use shorter TS pieces on the next segment if this one
+            // showed frequent safe video boundaries in its first second.
+            if (!index) entry.frequentCuts ??= !entry.init && parser.units >= 8;
             entry.cuts[index] = cut.seconds;
             ready[index++].resolve(Buffer.from(data.subarray(offset, cut.offset)));
             offset = cut.offset;
@@ -197,7 +222,10 @@ export class PartWindow {
     load(entry, controller = new AbortController()) {
         const timeout = Math.ceil(entry.duration * 1000) + 2000;
         const signal = AbortSignal.any([this.signal, controller.signal, AbortSignal.timeout(timeout)]);
-        const ready = Array.from({ length: entry.count }, () => Promise.withResolvers());
+        // Only a proven, densely timestamped TS feed uses three cuts
+        // when a two-second segment overruns. Unused slots stay unlisted.
+        const capacity = entry.count === 3 ? 4 : entry.count;
+        const ready = Array.from({ length: capacity }, () => Promise.withResolvers());
         const parts = ready.map(part => part.promise);
         download(entry, signal, this.open, ready).catch(() => {
             for (const part of ready) part.resolve(null);
@@ -207,9 +235,10 @@ export class PartWindow {
         return this.remember(entry, parts);
     }
 
-    async split(hint, established) {
+    async split(hint, mode) {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), established ? 1800 : PROBE_MS);
+        const budget = mode === 'confirmed' ? CONFIRMED_PROBE_MS : mode === 'live' ? 1800 : PROBE_MS;
+        const timer = setTimeout(() => controller.abort(), budget);
         try {
             let init;
             if (hint.map) {
@@ -221,14 +250,20 @@ export class PartWindow {
                 init = this.init;
                 if (!init) return null;
             }
-            const entry = { uri: hint.uri, init, duration: hint.duration, count: hint.duration > 3 ? 4 : 2, listed: 2, cuts: [] };
+            // Keep the startup gate on its original two/four-piece schedule.
+            // Once established, ~2/3 s refills leave more room for network
+            // jitter without increasing the viewer's distance from live.
+            const frequent = !init && this.entries.get(hint.liveSequence - 1)?.frequentCuts;
+            const count = (hint.duration > 3 ? 2 : 1) * (frequent ? 3 : 2);
+            const entry = { uri: hint.uri, init, duration: hint.duration, count, listed: 2, cuts: [],
+                opening: this.visible == null && count === 4 };
             const pieces = this.load(entry, controller);
-            if (await pieces[0]) {
+            if (await pieces[mode === 'confirmed' ? entry.count - 1 : 0]) {
                 // On a late join several seconds may already be on the wire.
                 // Include that burst in the first playlist instead of making
                 // the player wait a full reload to reach its startup gate.
                 clearTimeout(timer);
-                if (entry.count === 4 && !established) {
+                if (entry.count === 4 && mode === 'startup') {
                     await Promise.race([pieces[2], new Promise(resolve => setTimeout(resolve, 120))]);
                 }
                 return entry;
@@ -238,6 +273,19 @@ export class PartWindow {
         } finally {
             clearTimeout(timer);
         }
+    }
+
+    // When hints return, the player may still need the just-published
+    // segment. Waiting here for the *next* first cut can exhaust its buffer.
+    // Split the confirmed file instead so hls.js reloads after its short
+    // final piece. The next poll can then open the in-progress segment.
+    async splitConfirmed({ sequence, segment }) {
+        if (this.visible == null || sequence <= this.visible || this.entries.has(sequence) || this.whole.has(sequence) ||
+            !segment.verifiedLive || !splittable(segment) || performance.now() < this.retryAt) return false;
+        const entry = await this.split(segment, 'confirmed').catch(() => null);
+        if (!entry || this.signal.aborted) return false;
+        this.entries.set(sequence, entry);
+        return true;
     }
 
     async prepare(window, hint, enabled) {
@@ -255,13 +303,11 @@ export class PartWindow {
         const sn = hint.liveSequence;
         // Never change a whole segment into a split after listing it.
         if (!this.entries.has(sn)) {
-            const eligible = enabled && ((hint.duration >= 1.95 && hint.duration <= 2.05) ||
-                (!hint.map && hint.duration >= 3.95 && hint.duration <= 4.2)) &&
-                performance.now() >= (this.retryAt ?? 0);
+            const eligible = enabled && splittable(hint) && performance.now() >= (this.retryAt ?? 0);
             // A single slow segment during an ad transition shouldn't
             // disable a working split stream for the rest of the break.
             const established = !!this.entries.get(sn - 1);
-            const entry = eligible ? await this.split(hint, established).catch(() => null) : null;
+            const entry = eligible ? await this.split(hint, established ? 'live' : 'startup').catch(() => null) : null;
             if (eligible && !entry && !established) this.retryAt = performance.now() + 30000;
             this.entries.set(sn, entry);
         }
@@ -282,7 +328,17 @@ export class PartWindow {
 
     async waitForPiece(sn) {
         const entry = this.entries.get(sn);
-        if (!entry?.headServed || sn !== this.visible) return;
+        if (!entry || sn !== this.visible) return;
+        // A playlist refresh can beat the first media request for a new
+        // segment. Once the preceding head was played, returning the same
+        // playlist here could make hls.js wait two seconds for the next cut.
+        if (!entry.headServed && !this.entries.get(sn - 1)?.headServed) return;
+        // The host needs three seconds to start. Listing just the third
+        // piece before it is ready can make hls.js schedule a four-second
+        // reload while the playhead is still at zero. Group this one refill.
+        if (entry.opening && entry.listed === 2 && entry.cuts.length < 3) {
+            await this.cache.get(entry)?.[2];
+        }
         if (entry.cuts.length >= entry.listed) return 'advanced';
         const pending = this.cache.get(entry)?.[entry.listed - 1];
         if (!pending || !await pending) return;
@@ -291,7 +347,7 @@ export class PartWindow {
 
     startDepth(hint) {
         const entry = this.entries.get(hint.liveSequence);
-        if (entry?.count !== 4) return hint.duration;
+        if (!entry || hint.duration <= 3) return hint.duration;
         return hint.duration * (entry.cuts.length + 1) / entry.count;
     }
 
@@ -360,7 +416,8 @@ export class PartWindow {
         let previous = 0;
         for (let i = 0; i < entry.listed; i++) {
             const final = i + 1 === entry.listed && !inProgress;
-            const end = final && segment.duration > previous ? segment.duration : entry.offsets[i] ?? entry.duration;
+            const end = final && segment.duration > previous ? segment.duration :
+                entry.offsets[i] ?? entry.duration * (i + 1) / entry.count;
             lines.push('#EXTINF:' + Number((end - previous).toFixed(5)) + ',live', url + i + '.ts');
             previous = end;
         }

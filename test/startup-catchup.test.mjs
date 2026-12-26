@@ -54,6 +54,62 @@ test('split delivery places the player before its first frame and never seeks ag
     assert.equal(s.video.currentTime, 27.62);
 });
 
+test('a half-second burst before the first long-stream frame is recovered without another seek', t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const s = setup(t, { isSplit: () => true, getEarlyDuration: () => 4.167,
+        getTarget: () => 1, video: { currentTime: 28, playbackRate: 1 } });
+    s.emit('play');
+    s.video.buffered = ranges([[20, 29.5]]);
+    s.emit('playing');
+    assert.equal(s.video.currentTime, 27.62);
+    assert.equal(s.video.playbackRate, 1.055);
+    now += 8000;
+    const position = s.video.currentTime + 8 * s.video.playbackRate;
+    s.video.currentTime = position;
+    s.video.buffered = ranges([[20, position + 1.45]]);
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1);
+    assert.equal(s.video.currentTime, position);
+});
+
+test('a late burst after the first long-stream frame does not leave a permanent delay', t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const s = setup(t, { isSplit: () => true, getEarlyDuration: () => 4.167,
+        getTarget: () => 1, video: { currentTime: 28, playbackRate: 1 } });
+    s.emit('play');
+    s.emit('playing');
+    assert.equal(s.video.playbackRate, 1);
+    now = 750;
+    s.video.currentTime += 0.75;
+    s.video.buffered = ranges([[20, 31.37]]);
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1.055);
+    assert.equal(s.video.currentTime, 28.37);
+    now += 30000;
+    s.video.currentTime += 30 * s.video.playbackRate;
+    s.video.buffered = ranges([[35, s.video.currentTime + 1.35]]);
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1);
+});
+
+test('a four-second whole-segment opening covers the first reload, then gives up the extra reserve', t => {
+    let split = false;
+    const s = setup(t, { isSplit: () => split, getEarlyDuration: () => 4.167,
+        getTarget: () => 1, video: { currentTime: 28, playbackRate: 1, buffered: ranges([[24.83, 29]]) } });
+    s.emit('play');
+    assert.ok(s.video.currentTime > 24.83 && s.video.currentTime < 24.9);
+    const position = s.video.currentTime;
+    s.emit('playing');
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1);
+    split = true;
+    s.emit('timeupdate');
+    assert.equal(s.video.playbackRate, 1.055);
+    assert.equal(s.video.currentTime, position);
+});
+
 function stalled(t) {
     let now = 0;
     t.mock.method(performance, 'now', () => now);
@@ -131,6 +187,83 @@ test('temporarily switching to whole segments does not cancel an already measure
     assert.equal(s.video.playbackRate, 1.055);
     assert.equal(s.video.currentTime, 28.62, 'recovery never seeks');
 });
+
+function delayedSplit(t) {
+    let now = 0, split = false;
+    t.mock.method(performance, 'now', () => now);
+    const s = setup(t, { isSplit: () => split, getEarlyDuration: () => split ? 2 : 0,
+        getTarget: () => 1, video: { currentTime: 28, playbackRate: 1 } });
+    s.emit('play');
+    assert.equal(s.video.currentTime, 26.8);
+    s.emit('playing');
+    return { ...s, enable() { split = true; }, stall(ms) {
+        s.video.readyState = 2;
+        s.emit('waiting');
+        now += ms;
+        s.video.readyState = 3;
+    }, update(ms, ahead) {
+        now += ms;
+        s.video.currentTime += ms * s.video.playbackRate / 1000;
+        const position = s.video.currentTime;
+        s.video.buffered = ranges([[20, position + ahead]]);
+        s.emit('timeupdate');
+        assert.equal(s.video.currentTime, position, 'no catch-up seek');
+    } };
+}
+
+test('a whole-segment opening can recover once early refills have enough video', t => {
+    const s = delayedSplit(t);
+    s.update(30000, 3);
+    assert.equal(s.video.playbackRate, 1, 'no acceleration while waiting for early delivery');
+    s.enable();
+    s.update(250, 1.1);
+    assert.equal(s.video.playbackRate, 1);
+    s.update(500, 2.38);
+    assert.equal(s.video.playbackRate, 1.055);
+    s.update(6000, 0.4);
+    assert.equal(s.video.playbackRate, 1, 'yield to a thin buffer');
+    s.update(500, 2);
+    assert.equal(s.video.playbackRate, 1.055);
+    s.update(11000, 2);
+    assert.equal(s.video.playbackRate, 1, 'only the measured surplus is recovered');
+    s.update(5000, 3);
+    assert.equal(s.video.playbackRate, 1, 'later refills do not rearm startup catch-up');
+});
+
+test('a whole-segment opening counts a stall only once and remains eligible for later stalls', t => {
+    const s = delayedSplit(t);
+    s.stall(500);
+    s.enable();
+    s.update(500, 2.38);
+    assert.equal(s.video.playbackRate, 1.055);
+    s.update(17000, 2);
+    assert.equal(s.video.playbackRate, 1);
+    s.stall(500);
+    s.update(500, 1.9);
+    assert.equal(s.video.playbackRate, 1.055);
+});
+
+test('a late split cannot override a manual speed', t => {
+    const s = delayedSplit(t);
+    s.video.playbackRate = 1.25;
+    s.update(2000, 3);
+    s.enable();
+    s.update(1000, 3);
+    assert.equal(s.video.playbackRate, 1.25);
+    s.video.playbackRate = 1;
+    s.update(1000, 3);
+    assert.equal(s.video.playbackRate, 1);
+});
+
+for (const event of ['pause', 'seeking']) {
+    test('a late split respects a previous ' + event, t => {
+        const s = delayedSplit(t);
+        s.emit(event);
+        s.enable();
+        s.update(500, 3);
+        assert.equal(s.video.playbackRate, 1);
+    });
+}
 
 test('successive short stalls recover elapsed time without seeking', t => {
     let now = 0;

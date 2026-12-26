@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import { startPlaybackServer } from '../src/playback.mjs';
+import { LiveWindow, parse } from '../src/hls.mjs';
+import { PartWindow } from '../src/parts.mjs';
 import { readMaster } from '../src/twitch.mjs';
 import { createMobileResolver, selectQuality } from '../src/mobile.mjs';
 import { loadPublicMaster } from '../src/twitch-master.mjs';
@@ -559,6 +561,276 @@ test('irregular video needs prior split evidence, clean hints and a successful n
     }
 });
 
+for (const [duration, short, cuts] of [[2, 0.633, [0, 81000]], [4.167, 2.483, [0, 94500, 188100, 281700]]]) {
+    test('a ' + short + 's segment ending before the next cut keeps the following two refills', async t => {
+        let now = 0;
+        t.mock.method(performance, 'now', () => now);
+        const list = end => withFutureHint(media(100, end, { duration }), end + 2)
+            .replace('#EXTINF:' + duration + ',live\n' + CDN + '/live/104.ts', '#EXTINF:' + short + ',live\n' + CDN + '/live/104.ts');
+        const feeds = { main: list(102) };
+        const { load } = await relay(t, feeds, undefined, undefined, {
+            getTargetLatency: () => 1,
+            readMedia: async function* (uri) {
+                const end = uri.includes('/104.ts') ? short : duration;
+                yield Buffer.concat(cuts.filter(pts => pts < end * 90000).map(packet));
+            },
+        });
+        assert.match(await load(), /\/103\/1\.ts/);
+        now += 2000;
+        feeds.main = list(103);
+        const before = await load();
+        for (const edge of [104, 105]) {
+            now += 2000;
+            feeds.main = list(edge);
+            const after = await load();
+            assert.ok(after.includes('/' + (edge + 1) + '/1.ts'));
+            const pieces = body => body.split('\n').filter(line => line.includes('/104/') || line.includes('/104.ts'));
+            assert.deepEqual(pieces(after), pieces(before), 'do not renumber previously advertised media');
+            assert.equal(pieces(after).length, duration === 2 ? 1 : 3);
+        }
+    });
+}
+
+test('a delayed main playlist survives an empty backup search without withdrawing a requested tail', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const live = withFutureHint(media(100, 102, { duration: 4.167 }), 104);
+    const feeds = { main: live };
+    const { load } = await relay(t, feeds, undefined, undefined, {
+        getTargetLatency: () => 1, loadMaster: async () => null,
+        readMedia: async function* () { yield Buffer.concat([0, 94500, 188100, 281700].map(packet)); },
+    });
+    const first = await load();
+    const tail = first.trim().split('\n').at(-1);
+    now += 1000;
+    feeds.main = delay(325, live);
+    assert.equal(await load(), first);
+    assert.equal((await fetch(tail)).status, 200);
+    now += 1000;
+    feeds.main = delay(325, AD);
+    assert.doesNotMatch(await load(), /\/103\/|adsquared|PREFETCH/);
+});
+
+test('only a matching live standby can supply missing hints and it cannot replace the main feed', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const missing = media(100, 102, { hints: false });
+    const standby = withFutureHint(media(100, 102, { signed: 'standby' }), 104);
+    const feeds = { main: missing, embed: standby };
+    const reports = [];
+    const { load, resolve } = await relay(t, feeds, undefined, status => reports.push(status), {
+        getTargetLatency: () => 1,
+        readMedia: async function* () { yield Buffer.concat([packet(0), packet(81000)]); },
+    });
+    assert.match(await load(), /\/103\/1\.ts/);
+    assert.deepEqual(reports.at(-1), { serving: true, earlyDuration: 2, split: true });
+    now += 400;
+    feeds.embed = standby.replace('/live/103.ts', '/other/103.ts');
+    assert.doesNotMatch(await load(), /\/103\//, 'a different hint cannot authorize a pending piece');
+    for (const [main, embed] of [
+        [missing, AD],
+        [missing, standby.replace('/live/102.ts', '/other/102.ts')],
+        [missing, standby.replace(new Date(LIVE_AT + 204000).toISOString(), new Date(LIVE_AT + 204001).toISOString())],
+        [missing, standby + '#EXT-X-ENDLIST\n'],
+        [missing, standby + '#EXT-X-PREFETCH-DISCONTINUITY\n'],
+        [missing + '#EXT-X-PREFETCH-DISCONTINUITY\n', standby],
+        [media(100, 102, { signed: 'host' }), standby],
+    ]) {
+        Object.assign(feeds, { main, embed });
+        now += 500;
+        const body = await (await resolve()).load();
+        assert.doesNotMatch(body, /\/103\/|adsquared/);
+    }
+});
+
+test('a delayed matching standby keeps a playing split supplied when the main hint disappears', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = { main: withFutureHint(media(100, 102), 104), embed: AD };
+    const { load } = await relay(t, feeds, undefined, undefined, {
+        getTargetLatency: () => 1,
+        readMedia: async function* () { yield Buffer.concat([packet(0), packet(81000)]); },
+    });
+    const opening = await load();
+    const head = opening.split('\n').find(line => line.endsWith('/103/0.ts'));
+    assert.equal((await fetch(head)).status, 200);
+    now += 2000;
+    feeds.main = media(100, 103, { hints: false });
+    feeds.embed = delay(270, withFutureHint(media(100, 103, { signed: 'standby' }), 105));
+    assert.match(await load(), /\/104\/1\.ts/);
+});
+
+test('a short segment exactly at the first cut needs matching video across both handoff reloads', () => {
+    for (const matched of [true, false]) {
+        const window = new LiveWindow();
+        const read = text => parse(text, CDN + '/live.m3u8', true);
+        assert.ok(window.accept(read(media(100, 103)), 'embed'));
+        // A split was attempted on 104, but it ended before the next access unit.
+        window.parts = { entries: new Map([
+            [103, { duration: 2, count: 3, cuts: [0.65, 1.31667] }],
+            [104, null],
+        ]) };
+        for (const last of [104, 105]) {
+            let list = withFutureHint(media(100, last, { signed: 'host' }), last + 2)
+                .replace('#EXTINF:2,live\n' + CDN + '/live/104.ts', '#EXTINF:0.65,live\n' + CDN + '/live/104.ts');
+            if (!matched) list = list.replace('/live/103.ts', '/different/103.ts');
+            assert.ok(window.accept(read(list), 'main'));
+            const hint = window.inProgress(undefined, undefined, true);
+            assert.equal(hint?.liveSequence, matched ? last + 1 : undefined);
+            if (matched) assert.ok(hint.splitOnly && hint.duration === 2);
+        }
+    }
+});
+
+test('on return of hints the player gets the confirmed video before waiting for another cut', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = { main: media(100, 102, { hints: false }) };
+    const reads = [];
+    const { load } = await relay(t, feeds, undefined, undefined, {
+        getTargetLatency: () => 1,
+        readMedia: async function* (uri) {
+            reads.push(new URL(uri).pathname);
+            yield Buffer.concat([packet(0), packet(81000)]);
+        },
+    });
+    assert.match(await load(), /\/102\/whole\.ts/);
+    now += 2000;
+    feeds.main = withFutureHint(media(101, 103), 105);
+    const confirmed = await load();
+    assert.match(confirmed, /\/103\/1\.ts/);
+    assert.doesNotMatch(confirmed, /\/104\//);
+    assert.deepEqual(reads, ['/live/101.ts', '/live/103.ts']);
+    now += 1000;
+    const early = await load();
+    assert.match(early, /\/104\/1\.ts/);
+    assert.ok(early.includes(confirmed.split('\n').find(line => line.includes('/103/1.ts'))));
+    assert.equal(reads.filter(uri => uri === '/live/103.ts').length, 1);
+});
+
+test('an extended two-second segment gives the player its extra tail and keeps the next two refills', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const live = last => withFutureHint(media(100, last), last + 2)
+        .replace('#EXTINF:2,live\n' + CDN + '/live/104.ts', '#EXTINF:2.85,live\n' + CDN + '/live/104.ts');
+    const feeds = { main: live(102) };
+    const packets = Buffer.concat(Array.from({ length: 171 }, (_, i) => packet(i * 1500)));
+    const { load } = await relay(t, feeds, undefined, undefined, {
+        getTargetLatency: () => 1,
+        readMedia: async function* (uri) {
+            yield uri.includes('/104.ts') ? packets : packets.subarray(0, 120 * 188);
+        },
+    });
+    await load();
+    now += 2000;
+    feeds.main = live(103);
+    const first = (await load()).split('\n');
+    const pieces = first.filter(line => line.includes('/104/'));
+    assert.equal(pieces.length, 4);
+    const lengths = lines => pieces.map(url => Number(lines[lines.indexOf(url) - 1].split(/[:,]/)[1]));
+    assert.ok(lengths(first).every(s => s > 0));
+    const bytes = await Promise.all(pieces.map(async url => Buffer.from(await (await fetch(url)).arrayBuffer())));
+    assert.deepEqual(Buffer.concat(bytes), packets);
+    for (const edge of [104, 105]) {
+        now += 2000;
+        feeds.main = live(edge);
+        const lines = (await load()).split('\n');
+        assert.deepEqual(lines.filter(line => line.includes('/104/')), pieces);
+        assert.ok(Math.abs(lengths(lines).reduce((a, b) => a + b) - 2.85) < 0.0001);
+        assert.ok(lines.some(line => line.endsWith('/' + (edge + 1) + '/1.ts')));
+    }
+});
+
+for (const [duration, count] of [[2, 3], [4.167, 6]]) {
+    test('frequent video boundaries allow ' + count + ' intact TS pieces after startup', async t => {
+        let now = 0;
+        t.mock.method(performance, 'now', () => now);
+        const live = last => withFutureHint(media(100, last, { duration }), last + 2);
+        const feeds = { main: live(102) };
+        const bytes = Buffer.concat(Array.from({ length: Math.round(duration * 60) }, (_, i) => packet(i * 1500)));
+        const { load } = await relay(t, feeds, undefined, undefined, {
+            getTargetLatency: () => 1,
+            readMedia: async function* () { yield bytes; },
+        });
+        assert.equal((await load()).split('\n').filter(line => line.includes('/103/')).length, duration === 2 ? 2 : 4);
+        now += duration * 1000;
+        feeds.main = live(103);
+        const lines = (await load()).split('\n');
+        const urls = lines.filter(line => line.includes('/104/'));
+        assert.equal(urls.length, count);
+        for (const url of urls) {
+            const seconds = Number(lines[lines.indexOf(url) - 1].split(/[:,]/)[1]);
+            assert.ok(seconds > 0.6 && seconds < 0.75);
+        }
+        const data = await Promise.all(urls.map(async url => Buffer.from(await (await fetch(url)).arrayBuffer())));
+        assert.deepEqual(Buffer.concat(data), bytes);
+        assert.equal((await fetch(urls[0].replace('/0.ts', '/' + count + '.ts'))).status, 404);
+    });
+}
+
+for (const blocked of [false, true]) {
+    test('a matching midroll backup waits for the next piece and ' +
+        (blocked ? 'rejects expired evidence' : 'advances on that reload'), { timeout: 4000 }, async t => {
+        let now = 0;
+        t.mock.method(performance, 'now', () => now);
+        const waiting = Promise.withResolvers(), finish = Promise.withResolvers();
+        t.after(() => finish.resolve());
+        const waitForPiece = PartWindow.prototype.waitForPiece;
+        t.mock.method(PartWindow.prototype, 'waitForPiece', function (sn) {
+            waiting.resolve();
+            return waitForPiece.call(this, sn);
+        });
+        const live = withFutureHint(media(100, 102, { duration: 4.167 }), 104);
+        const feeds = { main: live, embed: AD };
+        const { load } = await relay(t, feeds, undefined, undefined, {
+            getTargetLatency: () => 1,
+            readMedia: async function* () {
+                yield Buffer.concat([0, 94500, 188100].map(packet));
+                await finish.promise;
+                yield packet(281700);
+            },
+        });
+        const first = await load();
+        assert.doesNotMatch(first, /\/103\/3\.ts/);
+        const head = first.split('\n').find(line => line.includes('/103/0.ts'));
+        assert.equal((await fetch(head)).status, 200);
+        now = 2100;
+        feeds.main = AD;
+        feeds.embed = live;
+        const reload = load();
+        assert.equal(await Promise.race([waiting.promise, reload]), undefined);
+        if (blocked) {
+            now += 500;
+            feeds.embed = AD;
+        }
+        finish.resolve();
+        const result = await reload;
+        if (blocked) assert.doesNotMatch(result, /\/103\/|adsquared/);
+        else assert.match(result, /\/103\/3\.ts/);
+    });
+}
+
+test('a missing hint rechecks at publication before returning another empty refill', async t => {
+    let now = 0, reads = 0;
+    t.mock.method(performance, 'now', () => now);
+    const live = withFutureHint(media(100, 102), 104);
+    const missing = media(100, 103, { hints: false });
+    const recovered = withFutureHint(media(100, 104), 106);
+    const { load } = await relay(t, {}, undefined, undefined, {
+        getTargetLatency: () => 1,
+        loadMaster: async () => null,
+        readText: async url => ({ url, text: !now ? live : ++reads <= 2 ? missing : recovered }),
+        readMedia: async function* () { yield Buffer.concat([packet(0), packet(81000)]); },
+    });
+    const head = (await load()).split('\n').find(line => line.includes('/103/0.ts'));
+    assert.equal((await fetch(head)).status, 200);
+    now = 2000;
+    assert.doesNotMatch(await load(), /\/104\//);
+    now = 3500;
+    assert.match(await load(), /\/104\/1\.ts/);
+    assert.equal(reads, 3);
+});
+
 test('fresh matching backup evidence covers the second half of a long in-flight segment', async t => {
     let now = 0;
     t.mock.method(performance, 'now', () => now);
@@ -576,6 +848,23 @@ test('fresh matching backup evidence covers the second half of a long in-flight 
     assert.equal(await load(), opening);
     now = 4300;
     assert.doesNotMatch(await load(), /\/103\/|adsquared/);
+});
+
+test('a four-second fallback reports its reload interval separately until early delivery starts', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const feeds = { main: media(100, 102, { duration: 4.167, hints: false }) };
+    const reports = [];
+    const { load } = await relay(t, feeds, undefined, status => reports.push(status), {
+        getTargetLatency: () => 1,
+        readMedia: async function* () { yield Buffer.concat([0, 94500, 188100, 281700].map(packet)); },
+    });
+    await load();
+    assert.deepEqual(reports.at(-1), { serving: true, wholeDuration: 4.167 });
+    now += 500;
+    feeds.main = withFutureHint(media(100, 102, { duration: 4.167 }), 104);
+    await load();
+    assert.deepEqual(reports.at(-1), { serving: true, earlyDuration: 4.167, split: true });
 });
 
 test('a failed long-segment probe does not promote the whole in-flight segment', async t => {
@@ -1494,5 +1783,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.8', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.9', hooks: [] }, {}, null, null]);
 });

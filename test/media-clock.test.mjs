@@ -71,6 +71,89 @@ test('a timestamped continuation inside a compressed frame cannot end a piece', 
     { offset: 376, seconds: 0.9 });
 });
 
+test('the first long refill waits until the three-second startup gate can open', async t => {
+  const second = Promise.withResolvers(), third = Promise.withResolvers();
+  t.after(() => { second.resolve(); third.resolve(); });
+  const packets = [0, 94500, 188100, 281700].map(pts => tsPacket(encodePts(pts)));
+  const parts = new PartWindow('http://localhost', new AbortController().signal, null, async function* () {
+    yield Buffer.concat(packets.slice(0, 2));
+    await second.promise;
+    yield packets[2];
+    await third.promise;
+    yield packets[3];
+  }, new Map());
+  const hint = { duration: 4.167, liveSequence: 11 };
+  await parts.prepare({ window: [{ sequence: 10, segment: {} }] }, hint, true);
+  parts.visible = 11;
+  parts.append([], 11, hint, true);
+  assert.deepEqual(await parts.read(11, 0), packets[0]);
+  let advanced = false;
+  const pending = parts.waitForPiece(11).then(result => { advanced = true; return result; });
+  second.resolve();
+  assert.deepEqual(await parts.read(11, 1), packets[1]);
+  assert.equal(advanced, false);
+  third.resolve();
+  assert.equal(await pending, 'advanced');
+  const next = [];
+  parts.append(next, 11, hint, true);
+  assert.equal(next.length, 8);
+  assert.deepEqual(await parts.read(11, 2), packets[2]);
+  assert.deepEqual(await parts.read(11, 3), packets[3]);
+});
+
+test('a playlist reload ahead of a new head request waits for fresh video only on an established stream', async t => {
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const packets = [0, 94500, 188100, 281700].map(pts => tsPacket(encodePts(pts)));
+  const parts = new PartWindow('http://localhost', new AbortController().signal, null, async function* (uri) {
+    yield Buffer.concat(packets.slice(0, 2));
+    if (uri === 'next') await release.promise;
+    yield Buffer.concat(packets.slice(2));
+  }, new Map());
+  const segment = { duration: 4.167 };
+  const window = { window: [{ sequence: 10, segment }] };
+  for (const [sn, uri] of [[11, 'first'], [12, 'next']]) {
+    const hint = { ...segment, liveSequence: sn, uri };
+    assert.equal(await parts.prepare(window, hint, true), true);
+    parts.visible = sn;
+    parts.append([], sn, hint, true);
+    if (sn === 11) {
+      assert.equal(await parts.waitForPiece(sn), undefined);
+      assert.deepEqual(await parts.read(sn, 0), packets[0]);
+    }
+  }
+  const pending = parts.waitForPiece(12);
+  release.resolve();
+  assert.equal(await pending, 'advanced');
+  assert.deepEqual(await parts.read(12, 0), packets[0]);
+});
+
+test('a skipped cut keeps every remaining TS packet together, including on rewind', async () => {
+  const data = [0, 10000, 20000, 30000, 40000, 50000, 60000, 70000, 94500, 216000, 308000]
+    .map(pts => tsPacket(encodePts(pts)));
+  const cache = new Map();
+  const parts = new PartWindow('http://localhost', new AbortController().signal, null, async function* () {
+    yield Buffer.concat(data.slice(0, 9));
+    yield Buffer.concat(data.slice(9));
+  }, cache);
+  const hint = { duration: 4.167, liveSequence: 11 };
+  assert.equal(await parts.prepare({ window: [{ sequence: 10, segment: {} }] }, hint, true), true);
+  parts.visible = 11;
+  parts.append([], 11, hint, true);
+  assert.deepEqual(await parts.read(11, 1), Buffer.concat(data.slice(8)));
+  assert.equal(parts.entries.get(11).frequentCuts, false);
+  for (let i = 0; i < 2; i++) {
+    const result = [];
+    parts.append(result, 11, hint);
+    assert.equal(result.length, 4);
+    assert.deepEqual(await parts.read(11, 0), Buffer.concat(data.slice(0, 8)));
+    assert.deepEqual(await parts.read(11, 1), Buffer.concat(data.slice(8)));
+    assert.equal(await parts.read(11, 2), null);
+    cache.clear();
+  }
+  assert.equal(parts.entries.get(11).frequentCuts, false);
+});
+
 test('a shortened long segment ends with real video and accounts for only the pieces listed', async () => {
   const data = [0, 93600, 188100, 243000].map(pts => tsPacket(encodePts(pts)));
   const finish = Promise.withResolvers();

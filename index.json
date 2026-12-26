@@ -3,47 +3,47 @@
   "name": "StreamNook Plugins",
   "operator": "MrCool-888",
   "operator_pubkey": "RWQ5R4L71H6q81yuBVMLhODhaxak5uBnyjKrNhxwnDffFacXhjDszmeS",
-  "generated_at": "2026-12-25T04:09:38Z",
+  "generated_at": "2026-12-26T03:38:06Z",
   "plugins": [
     {
       "id": "community.mrcool-888.cleanfeed",
       "name": "Twitch CleanFeed",
-      "version": "2.1.8",
+      "version": "2.1.9",
       "tier": "C",
       "description": "Blocks detected Twitch live ads and sets a 1-second live target the first time CleanFeed is enabled.",
       "homepage": "https://github.com/MrCool-888/MrCool-StreamNookPlugins",
       "host_min": "8.10.0",
-      "updated_at": "2026-12-25T04:09:38Z",
+      "updated_at": "2026-12-26T03:38:06Z",
       "author": {
         "pubkey": "RWSEHfO3HGNDxESUwWwrFH6eq2FroQtj4nw8spexSwv2BYZJBtcOpHJy",
         "name": "MrCool-888"
       },
       "platforms": {
         "windows-x86_64": {
-          "sha256": "202b64a802cfaf7882520d86bb55ab9c567820a57a02df3e55f56c1f3e4b78ef",
-          "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.8/twitch-cleanfeed-streamnook-2.1.8-windows.zip",
-          "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.8/twitch-cleanfeed-streamnook-2.1.8-windows.zip.minisig",
-          "size": 36066071
+          "sha256": "18a25b91a89e99532d3d6456b25f7604d8e07dc973c4c797dc86c3cfb4241e08",
+          "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.9/twitch-cleanfeed-streamnook-2.1.9-windows.zip",
+          "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.9/twitch-cleanfeed-streamnook-2.1.9-windows.zip.minisig",
+          "size": 36072966
         },
         "android-aarch64": {
-          "sha256": "2bd299a27995bd98f8e72e9a341c47a82baeba53d5e84e9354341f1714cb9bb9",
-          "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.8/twitch-cleanfeed-streamnook-2.1.8-android.zip",
-          "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.8/twitch-cleanfeed-streamnook-2.1.8-android.zip.minisig",
-          "size": 73904
+          "sha256": "d54658f4b325d530336e0c22d798751dddc7881e9ab719d50237cf8e4eec4390",
+          "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.9/twitch-cleanfeed-streamnook-2.1.9-android.zip",
+          "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.9/twitch-cleanfeed-streamnook-2.1.9-android.zip.minisig",
+          "size": 76921
         },
         "android-x86_64": {
-          "sha256": "2bd299a27995bd98f8e72e9a341c47a82baeba53d5e84e9354341f1714cb9bb9",
-          "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.8/twitch-cleanfeed-streamnook-2.1.8-android.zip",
-          "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.8/twitch-cleanfeed-streamnook-2.1.8-android.zip.minisig",
-          "size": 73904
+          "sha256": "d54658f4b325d530336e0c22d798751dddc7881e9ab719d50237cf8e4eec4390",
+          "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.9/twitch-cleanfeed-streamnook-2.1.9-android.zip",
+          "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.9/twitch-cleanfeed-streamnook-2.1.9-android.zip.minisig",
+          "size": 76921
         }
       },
       "readme_url": "https://raw.githubusercontent.com/MrCool-888/MrCool-StreamNookPlugins/refs/heads/main/README.md",
       "artifact": {
-        "sha256": "202b64a802cfaf7882520d86bb55ab9c567820a57a02df3e55f56c1f3e4b78ef",
-        "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.8/twitch-cleanfeed-streamnook-2.1.8-windows.zip",
-        "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.8/twitch-cleanfeed-streamnook-2.1.8-windows.zip.minisig",
-        "size": 36066071
+        "sha256": "18a25b91a89e99532d3d6456b25f7604d8e07dc973c4c797dc86c3cfb4241e08",
+        "url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.9/twitch-cleanfeed-streamnook-2.1.9-windows.zip",
+        "signature_url": "https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases/download/v2.1.9/twitch-cleanfeed-streamnook-2.1.9-windows.zip.minisig",
+        "size": 36072966
       }
     },
     {

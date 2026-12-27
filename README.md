@@ -4,14 +4,14 @@ Add one Marketplace source to install and enable any of these plugins individual
 
 | Plugin | What it does | Platforms |
 | --- | --- | --- |
-| [Twitch CleanFeed](#twitch-cleanfeed) | Switches to compatible clean media during detected Twitch live ad breaks. | Windows x64, Android Plugin Preview, [Linux preview (local ZIP)](#install-the-linux-preview) |
+| [Twitch CleanFeed](#twitch-cleanfeed) | Switches to compatible clean media during detected Twitch live ad breaks. | Windows x64, Android Plugin Preview, Linux x64 and ARM64 |
 | [Chat Drafts](./companions/README.md#chat-drafts) | Saves reusable chat phrases and inserts one at the cursor for you to send. | Windows x64 |
 | [Screen Shade](./companions/README.md#screen-shade) | Dims the video and optionally adds a warm tint while leaving chat and controls bright. | Windows x64 |
 | [Watch Reminder](./companions/README.md#watch-reminder) | Shows a stretch reminder after your chosen amount of active viewing time. | Windows x64 |
 
 ## Install from Marketplace
 
-- On **Windows x64**, open **Marketplace → Sources → Add source** in StreamNook 8.10.0 or later.
+- On **Windows x64 or Linux x64/ARM64**, open **Marketplace → Sources → Add source** in StreamNook 8.10.0 or later.
 - On **Android**, open **You → Plugins → Sources → Add source** in [StreamNook Plugin Preview](https://github.com/MrCool-888/StreamNook-Android/releases).
 
 Paste the same source URL in either app and confirm the signing key fingerprint shown by StreamNook.
@@ -28,7 +28,7 @@ Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook. 
 
 CleanFeed sets StreamNook’s **Target latency** to **1.0 s** the first time it initializes this setting. Later changes in **Settings → Player → Latency & Buffering** are kept. The target controls how much video is buffered ahead of playback. Total delay also depends on Twitch’s publishing schedule, the player and your connection.
 
-CleanFeed 2.1.9 on Windows keeps video available through short segments and brief playlist delays. On supported streams, it can deliver two-second segments in three pieces and four-second segments in six. It switches to these shorter refills only after finding enough safe video boundaries. When a two-second segment runs long, CleanFeed can send the extra video in a fourth piece without waiting for another full segment.
+CleanFeed 2.1.10 on Windows and Linux keeps video available through short segments and brief playlist delays. On supported streams, it can deliver two-second segments in three pieces and four-second segments in six. It switches to these shorter refills only after finding enough safe video boundaries. When a two-second segment runs long, CleanFeed can send the extra video in a fourth piece without waiting for another full segment.
 
 With one stream open and **Target latency** set between **1 and 2 seconds**, CleanFeed can fetch video while Twitch is still encoding it. When it can split that video, CleanFeed aims to keep about 1.38 seconds buffered at startup. It sets the starting position before the first frame. A target above 2 seconds keeps whole-segment playback.
 
@@ -38,9 +38,9 @@ CleanFeed prepares a backup playlist in parallel, an approach inspired by [AdPar
 
 For Marketplace upgrades, choose **Update** on the **Installed** entry when the new version is available. Reopen any Twitch stream that was already playing.
 
-### Install the Linux preview
+### Install on Linux
 
-CleanFeed 2.1.10 uses the same playback code on Linux and Windows. The Linux ZIP includes Node.js and is installed locally, outside the Marketplace. Use StreamNook 8.10.0 or later on a glibc-based distribution such as Ubuntu or Fedora.
+CleanFeed 2.1.10 uses the same playback code on Linux and Windows. The Linux ZIP includes Node.js. Follow the Marketplace instructions above for automatic update checks. For a manual installation, follow the steps below. Use StreamNook 8.10.0 or later on a glibc-based distribution such as Ubuntu or Fedora.
 
 1. Extract the Linux ZIP for your CPU into a permanent folder in your home directory. Choose `linux-x64` for Intel or AMD computers and `linux-arm64` for 64-bit ARM.
 2. In the folder containing `plugin.toml`, run `chmod +x runtime/node` if your archive manager dropped the executable permission.

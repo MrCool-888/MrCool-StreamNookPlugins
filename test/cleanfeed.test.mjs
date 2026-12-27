@@ -70,7 +70,7 @@ test('all packaged contributions use identifiers accepted by StreamNook', async 
     }
 });
 
-test('when two requests hang, another profile can advance the Windows player', { timeout: 3000 }, async t => {
+test('when two requests hang, another profile can advance the desktop player', { timeout: 3000 }, async t => {
     const slow = Promise.withResolvers();
     t.after(() => slow.resolve(AD));
     const { load } = await relay(t, { main: slow.promise, embed: slow.promise, popout: media(100, 102) });
@@ -385,7 +385,7 @@ test('a recent advancing backup keeps playback moving while primary refresh is p
     assert.doesNotMatch(handoff, /#EXT-X-DISCONTINUITY\n|adsquared/);
 });
 
-test('Windows takes a clean standby after the primary repeats for a segment', async t => {
+test('desktop takes a clean standby after the primary repeats for a segment', async t => {
     let now = 0;
     t.mock.method(performance, 'now', () => now);
     const feeds = { main: media(100, 102), embed: media(100, 102), popout: AD, site: AD };
@@ -428,7 +428,7 @@ function withFutureHint(playlist, number) {
     return playlist + '#EXT-X-TWITCH-PREFETCH:' + CDN + '/live/' + number + '.ts?session=a\n';
 }
 
-test('Windows opens just the in-progress segment while the confirmed edge stays authoritative', async t => {
+test('desktop opens just the in-progress segment while the confirmed edge stays authoritative', async t => {
     let now = 0;
     t.mock.method(performance, 'now', () => now);
     const feeds = { main: withFutureHint(media(100, 102), 104), embed: AD };
@@ -1095,7 +1095,7 @@ test('cold startup reuses confirmed video and initialization bytes with a bounde
 });
 
 
-test('Windows serves a split only on the active solo route and withdraws it on an ad', async t => {
+test('desktop serves a split only on the active solo route and withdraws it on an ad', async t => {
     let now = 0;
     t.mock.method(performance, 'now', () => now);
     const feeds = { main: withFutureHint(media(100, 102), 104) };
@@ -1174,7 +1174,7 @@ test('early loading skips discontinuities, abnormal durations and changed maps',
     }
 });
 
-test('the Windows spare warms in parallel, refreshes periodically and is ready on a break', async t => {
+test('the desktop spare warms in parallel, refreshes periodically and is ready on a break', async t => {
     let now = 0;
     t.mock.method(performance, 'now', () => now);
     let spareReads = 0;
@@ -1239,7 +1239,7 @@ test('a tight solo target starts with enough published video to clear StreamNook
     assert.doesNotMatch(await load(), /#EXT-X-START:|adsquared/, 'a held window does not advertise a fresh start');
 });
 
-test('the first Windows playlist request reuses the media fetch started during resolution', async t => {
+test('the first desktop playlist request reuses the media fetch started during resolution', async t => {
     let requests = 0;
     const pending = Promise.withResolvers();
     t.after(() => pending.resolve(AD));
@@ -1260,7 +1260,7 @@ test('the first Windows playlist request reuses the media fetch started during r
     assert.equal(requests, 1, 'the first request shares the prepared media');
 });
 
-test('tight Windows playback checks once for a segment that was about to publish', async t => {
+test('tight desktop playback checks once for a segment that was about to publish', async t => {
     let now = 0;
     let reads = 0;
     t.mock.method(performance, 'now', () => now);
@@ -1744,7 +1744,7 @@ test('the first enable sets one second once and keeps subsequent player settings
     assert.equal(listeners.size, 0);
 });
 
-test('Windows startup reads the current profile target before the UI loads', async t => {
+test('desktop startup reads the current profile target before the UI loads', async t => {
     const profile = await mkdtemp(join(tmpdir(), 'cleanfeed-startup-'));
     t.after(() => rm(profile, { recursive: true, force: true }));
     const dataDir = join(profile, 'plugins', 'community.mrcool-888.cleanfeed', 'data');
@@ -1764,9 +1764,9 @@ test('Windows startup reads the current profile target before the UI loads', asy
     assert.equal(await readStartupTarget(profile), null);
 });
 
-test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 5000 }, async () => {
+test('the bundled desktop entry speaks protocol v1 without PATH', { timeout: 5000 }, async () => {
     const root = fileURLToPath(new URL('../', import.meta.url));
-    const runtime = fileURLToPath(new URL('../runtime/node.exe', import.meta.url));
+    const runtime = join(root, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node');
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'path'));
     const child = spawn(runtime, ['src/main.mjs'], { cwd: root, env: { ...env, PATH: '' }, windowsHide: true });
     const exited = once(child, 'close');
@@ -1783,5 +1783,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.9', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.10', hooks: [] }, {}, null, null]);
 });

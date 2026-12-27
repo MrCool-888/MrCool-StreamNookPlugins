@@ -4,7 +4,7 @@ Add one Marketplace source to install and enable any of these plugins individual
 
 | Plugin | What it does | Platforms |
 | --- | --- | --- |
-| [Twitch CleanFeed](#twitch-cleanfeed) | Switches to compatible clean media during detected Twitch live ad breaks. | Windows x64, Android Plugin Preview |
+| [Twitch CleanFeed](#twitch-cleanfeed) | Switches to compatible clean media during detected Twitch live ad breaks. | Windows x64, Android Plugin Preview, [Linux preview (local ZIP)](#install-the-linux-preview) |
 | [Chat Drafts](./companions/README.md#chat-drafts) | Saves reusable chat phrases and inserts one at the cursor for you to send. | Windows x64 |
 | [Screen Shade](./companions/README.md#screen-shade) | Dims the video and optionally adds a warm tint while leaving chat and controls bright. | Windows x64 |
 | [Watch Reminder](./companions/README.md#watch-reminder) | Shows a stretch reminder after your chosen amount of active viewing time. | Windows x64 |
@@ -38,6 +38,17 @@ CleanFeed prepares a backup playlist in parallel, an approach inspired by [AdPar
 
 For Marketplace upgrades, choose **Update** on the **Installed** entry when the new version is available. Reopen any Twitch stream that was already playing.
 
+### Install the Linux preview
+
+CleanFeed 2.1.10 uses the same playback code on Linux and Windows. The Linux ZIP includes Node.js and is installed locally, outside the Marketplace. Use StreamNook 8.10.0 or later on a glibc-based distribution such as Ubuntu or Fedora.
+
+1. Extract the Linux ZIP for your CPU into a permanent folder in your home directory. Choose `linux-x64` for Intel or AMD computers and `linux-arm64` for 64-bit ARM.
+2. In the folder containing `plugin.toml`, run `chmod +x runtime/node` if your archive manager dropped the executable permission.
+3. In StreamNook, open **Settings → Plugins → Sources → Develop → Register a plugin folder** and select that folder.
+4. Enable **Twitch CleanFeed** under **Installed**. Disable any other playback resolver and reopen your Twitch stream.
+
+To build from source with Python 3.11 or later, run `python3 scripts/package-linux.py` for x64 or add `--arch arm64`. The script verifies the Node.js v24.20.0 download and writes the ZIP to `dist/`.
+
 ### Install from a ZIP on Windows
 
 Use StreamNook 8.10.0 or later on Windows x64. The ZIP includes the runtime. [CleanFeed releases](https://github.com/MrCool-888/MrCool-StreamNookPlugins/releases)
@@ -49,7 +60,7 @@ Use StreamNook 8.10.0 or later on Windows x64. The ZIP includes the runtime. [Cl
 
 When upgrading, disable the old copy before registering the new folder. Enable the new copy after registration.
 
-### Ad status on Windows
+### Ad status on desktop
 
 On StreamNook 8.11, the top-left shield notice reads **Ad-free via CleanFeed** while CleanFeed serves the stream. Under **Settings → Integrations**, Twitch CleanFeed shows when it is ready for Twitch live streams, active on the current stream, or off. StreamNook selects one playback integration at a time.
 
@@ -71,7 +82,7 @@ The engine keeps backup video within the selected codec and container so the pla
 
 CleanFeed also checks the media clock when switching profiles, following the recovery changes in [PlugPlayStudio Twitch Adblock v2.1.1](https://github.com/PlugPlayStudio/twitch-adblock/releases/tag/v2.1.1). It can request the first 64 KiB of a segment or initialization file directly from Twitch. If the clocks disagree or repeated backup deliveries leave the player stuck, it temporarily skips that profile and looks for another clean feed.
 
-On Windows, CleanFeed uses StreamNook’s `playback.resolve` hook and gives each rendition a local playlist URL. For early delivery, CleanFeed fetches video directly from Twitch, separates it at existing media boundaries and serves the pieces over the local connection. At tight latency targets it also serves confirmed two-second segments and their initialization files locally, so the player can start without opening another connection to Twitch. If that download fails, the player can request the confirmed file directly. CleanFeed caches up to four media files in memory and saves no video to disk.
+On Windows and Linux, CleanFeed uses StreamNook’s `playback.resolve` hook and gives each rendition a local playlist URL. For early delivery, CleanFeed fetches video directly from Twitch, separates it at existing media boundaries and serves the pieces over the local connection. At tight latency targets it also serves confirmed two-second segments and their initialization files locally, so the player can start without opening another connection to Twitch. If that download fails, the player can request the confirmed file directly. CleanFeed caches up to four media files in memory and saves no video to disk.
 
 On Android, StreamNook supplies the player’s playlists through its plugin API. The Android player downloads video directly from Twitch. Starting with Android Plugin Preview 1.0.15, the player moves back toward your chosen live delay after a stall when new segments arrive. [StreamNook playback hooks](https://docs.streamnook.app/api-hooks)
 

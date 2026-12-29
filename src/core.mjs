@@ -14,6 +14,7 @@ const STARTUP_SAMPLE_MAX_AGE = 400;
 const EDGE_RECHECK_DELAY = 180;
 const EDGE_RECHECK_TIMEOUT = 250;
 const SPLIT_PLAYLIST_TIMEOUT = 500;
+const SPLIT_PUBLICATION_BUDGET = 650;
 const MISSING_HINT_RECHECK = 1000;
 const PROFILE_GRACE = 30;
 const SAME_EDGE_MS = 250;
@@ -237,9 +238,19 @@ class MediaLane {
         if (!piece) return;
         if (piece === 'advanced' && (this.usable(sample, performance.now()) || this.confirmsSplit(sample))) return sample;
         const feed = this.feeds.get(sample.context);
-        for (let i = 0; i < 3 && !this.session.signal.aborted; i++) {
-            if (i) await wait(100);
-            const fresh = await Promise.race([this.refresh(feed, 0), wait(SPLIT_PLAYLIST_TIMEOUT)]);
+        // The last bytes can arrive several hundred ms before the playlist
+        // advances. A duplicate response makes hls.js sleep for half a target
+        // duration (1-2 s). Poll only while the same clean tail is confirmed.
+        const deadline = performance.now() + SPLIT_PUBLICATION_BUDGET;
+        for (let i = 0; i < 6 && !this.session.signal.aborted; i++) {
+            if (i >= 3 && (sample.context !== this.window.source || !this.window.confirmsSplit(sample.playlist))) break;
+            if (i) {
+                if (performance.now() + 100 >= deadline) break;
+                await wait(100);
+            }
+            const remaining = deadline - performance.now();
+            if (remaining <= 0 || this.session.signal.aborted) break;
+            const fresh = await Promise.race([this.refresh(feed, 0), wait(Math.min(remaining, SPLIT_PLAYLIST_TIMEOUT))]);
             if (piece === 'advanced' || !fresh || fresh.playlist.ads || fresh.playlist.ended || this.advances(fresh)) return fresh;
             sample = fresh;
         }

@@ -28,7 +28,9 @@ Twitch CleanFeed 2.0.0 brings GiginoTV’s Twitch Adblock engine to StreamNook. 
 
 CleanFeed sets StreamNook’s **Target latency** to **1.0 s** the first time it initializes this setting. Later changes in **Settings → Player → Latency & Buffering** are kept. The target controls how much video is buffered ahead of playback. Total delay also depends on Twitch’s publishing schedule, the player and your connection.
 
-CleanFeed 2.1.10 on Windows and Linux keeps video available through short segments and brief playlist delays. On supported streams, it can deliver two-second segments in three pieces and four-second segments in six. It switches to these shorter refills only after finding enough safe video boundaries. When a two-second segment runs long, CleanFeed can send the extra video in a fourth piece without waiting for another full segment.
+CleanFeed 2.1.11 checks again when Twitch finishes sending video before updating its playlist. This helps avoid an extra player reload without increasing the startup buffer or changing your latency setting. On Linux, CleanFeed also retries autoplay once if StreamNook leaves a new live video paused after buffering. It checks the signed-in account locally to preserve chat-only playback on your own channel. The retry skips streams you have already played, manual pauses on the current player, and players with autoplay turned off.
+
+CleanFeed on Windows and Linux keeps video available through short segments and brief playlist delays. On supported streams, it can deliver two-second segments in three pieces and four-second segments in six. It switches to these shorter refills only after finding enough safe video boundaries. When a two-second segment runs long, CleanFeed can send the extra video in a fourth piece without waiting for another full segment.
 
 With one stream open and **Target latency** set between **1 and 2 seconds**, CleanFeed can fetch video while Twitch is still encoding it. When it can split that video, CleanFeed aims to keep about 1.38 seconds buffered at startup. It sets the starting position before the first frame. A target above 2 seconds keeps whole-segment playback.
 
@@ -40,7 +42,7 @@ For Marketplace upgrades, choose **Update** on the **Installed** entry when the 
 
 ### Install on Linux
 
-CleanFeed 2.1.10 uses the same playback code on Linux and Windows. The Linux ZIP includes Node.js. Follow the Marketplace instructions above for automatic update checks. For a manual installation, follow the steps below. Use StreamNook 8.10.0 or later on a glibc-based distribution such as Ubuntu or Fedora.
+CleanFeed 2.1.11 includes the Linux autoplay fix. The Linux ZIP includes Node.js. Follow the Marketplace instructions above for automatic update checks. For a manual installation, follow the steps below. Use StreamNook 8.10.0 or later on a glibc-based distribution such as Ubuntu or Fedora.
 
 1. Extract the Linux ZIP for your CPU into a permanent folder in your home directory. Choose `linux-x64` for Intel or AMD computers and `linux-arm64` for 64-bit ARM.
 2. In the folder containing `plugin.toml`, run `chmod +x runtime/node` if your archive manager dropped the executable permission.

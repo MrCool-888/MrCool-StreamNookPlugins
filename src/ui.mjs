@@ -199,9 +199,16 @@ function mountBadge(isBlocking) {
     };
 }
 
-export function mountLiveStart(isServing, getTarget, log = () => {}, getSegmentDuration = () => 0, isSplit = () => false) {
+export function mountLiveStart(isServing, getTarget, log = () => {}, getSegmentDuration = () => 0, isSplit = () => false, getChannel = () => null) {
     const sources = new WeakMap();
     let recovery;
+    let retryTimer;
+    let pausedChannel;
+    let disposed = false;
+    function clearRetry() {
+        if (retryTimer !== undefined) clearTimeout(retryTimer);
+        retryTimer = undefined;
+    }
     const playerSelector = PLAYER_CONTAINER + ' video';
     const mediaPrototype = globalThis.HTMLMediaElement?.prototype;
     // StreamNook exposes the buffered end as duration for the live seek bar.
@@ -213,6 +220,7 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getSegmentD
         if (!id || video !== document.querySelector(playerSelector)) return;
         let source = sources.get(video);
         if (source?.id !== id) {
+            clearRetry();
             source = { id, done: false };
             sources.set(video, source);
         }
@@ -347,13 +355,56 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getSegmentD
         catch { log('Could not set the initial live buffer'); }
     }
 
+    // Linux CEF can inherit the outgoing player's pause when StreamNook
+    // rebuilds the player. Let the normal three-second gate run first.
+    // Only the Linux solo relay supplies a channel. Never resume a player
+    // that has already played or received viewer input on this source.
+    function checkStartup({ target: video }) {
+        const channel = getChannel();
+        if (!channel || !isServing() || !video.paused || video !== document.querySelector(playerSelector) || !isLive(video)) return;
+        const source = sourceFor(video);
+        if (!source || source.done || source.started || source.retried || video.played.length) return;
+        if (pausedChannel && channel !== pausedChannel) pausedChannel = undefined;
+        if (pausedChannel === channel || retryTimer !== undefined) return;
+        const eligible = () => !disposed && isServing() && getChannel() === channel && sourceFor(video) === source &&
+            !source.done && !source.started && !video.played.length && video.paused && !video.seeking &&
+            !video.ended && !video.error && !document.hidden && video.readyState >= 2 && isLive(video) &&
+            video.buffered.length && video.buffered.end(video.buffered.length - 1) - video.buffered.start(0) >= 3;
+        if (!eligible()) return;
+        retryTimer = setTimeout(async () => {
+            retryTimer = undefined;
+            if (!eligible()) return;
+            source.retried = true;
+            try {
+                // StreamNook deliberately opens the broadcaster's own channel
+                // in chat-only mode. Leave it alone if identity is unknown.
+                const user = await window.__TAURI_INTERNALS__.invoke('get_user_info');
+                if (!user?.login || user.login.toLowerCase() === channel || !eligible()) return;
+                await video.play();
+                log('Resumed a paused Linux live start');
+            } catch { /* Leave the native play control available. */ }
+        }, 450);
+    }
+
     function onUserInput(event) {
         if (!event.isTrusted || (event.type === 'pointerdown' && !event.target?.closest?.(PLAYER_CONTAINER)) ||
             (event.type === 'keydown' && event.target?.closest?.('input,textarea,[contenteditable="true"]'))) return;
-        stop({ target: document.querySelector(playerSelector) });
+        const video = document.querySelector(playerSelector);
+        const source = sourceFor(video);
+        if (source) source.inputAt = performance.now();
+        stop({ target: video });
     }
     const listeners = {
-        play: prepare,
+        canplay: checkStartup,
+        seeked: checkStartup,
+        progress: checkStartup,
+        play: event => {
+            if (sourceFor(event.target)) {
+                clearRetry();
+                pausedChannel = undefined;
+            }
+            prepare(event);
+        },
         playing: event => {
             const video = event.target;
             const source = sourceFor(video);
@@ -376,7 +427,12 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getSegmentD
             if (source.followLive && isSplit()) recover(event);
             log('Live playback started with ' + ahead.toFixed(2) + 's buffered ahead');
         },
-        pause: event => { stop(event); cancel(event); },
+        pause: event => {
+            const source = sourceFor(event.target);
+            if (source && performance.now() - source.inputAt < 1000) pausedChannel = getChannel();
+            stop(event);
+            cancel(event);
+        },
         seeking: cancel,
         emptied: cancel,
         ended: cancel,
@@ -388,6 +444,8 @@ export function mountLiveStart(isServing, getTarget, log = () => {}, getSegmentD
     for (const [event, handler] of Object.entries(listeners)) document.addEventListener(event, handler, true);
     return {
         dispose() {
+            disposed = true;
+            clearRetry();
             releaseRate();
             recovery = undefined;
             for (const [event, handler] of Object.entries(listeners)) document.removeEventListener(event, handler, true);
@@ -430,6 +488,8 @@ export function activate(api) {
     const eventDisposers = new Set();
     let refreshId = 0;
     let startupTarget = null;
+    let startupChannel;
+    let autoplay = false;
     let segmentDuration = 0;
     let split = false;
     let startupDiagnostics = false;
@@ -440,8 +500,9 @@ export function activate(api) {
         if (startupDiagnostics) {
             void window.__TAURI_INTERNALS__.invoke('log_frontend_diag', { message: '[CleanFeed] ' + message }).catch(() => {});
         }
-    }, () => segmentDuration, () => split);
+    }, () => segmentDuration, () => split, () => autoplay ? startupChannel : null);
     const latency = watchPlayerLatency(api, (target, startsAtLive, diagnostics) => {
+        autoplay = startsAtLive;
         startupTarget = startsAtLive ? target : null;
         startupDiagnostics = diagnostics;
         if (state.runtime !== 'on') return;
@@ -513,6 +574,7 @@ export function activate(api) {
         if (payload.slot === PLAYBACK_SLOT) {
             window.clearTimeout(playbackExpiration);
             const serving = payload.value?.serving === true;
+            startupChannel = serving ? payload.value.channel : null;
             const duration = payload.value?.earlyDuration ?? payload.value?.wholeDuration;
             segmentDuration = serving && Number.isFinite(duration) && duration >= 0.9 &&
                 (duration <= 2.1 || (duration >= 3.95 && duration <= 4.2)) ? duration : 0;

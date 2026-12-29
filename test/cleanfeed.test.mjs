@@ -466,6 +466,45 @@ function packet(pts) {
     return bytes;
 }
 
+test('a completed split catches late publication before hls.js backs off for another reload', async t => {
+    let now = 0, reads = 0;
+    t.mock.method(performance, 'now', () => now);
+    const live = last => withFutureHint(media(100, last), last + 2);
+    const { load } = await relay(t, {}, undefined, undefined, {
+        getTargetLatency: () => 1,
+        loadMaster: async () => null,
+        readText: async url => ({ url, text: live(++reads < 6 ? 102 : 103) }),
+        readMedia: async function* () { yield Buffer.concat([packet(0), packet(81000)]); },
+    });
+    const opening = await load();
+    const head = opening.split('\n').find(line => line.endsWith('/103/0.ts'));
+    assert.equal((await fetch(head)).status, 200);
+    now = 2000;
+    const next = await load();
+    assert.match(next, /\/104\/1\.ts/);
+    assert.ok(next.includes(head));
+    assert.equal(reads, 6);
+    assert.equal(next.match(/#EXT-X-START:.*/)[0], opening.match(/#EXT-X-START:.*/)[0]);
+});
+
+test('late publication polling stops immediately at an ad boundary', async t => {
+    let now = 0, reads = 0;
+    t.mock.method(performance, 'now', () => now);
+    const live = withFutureHint(media(100, 102), 104);
+    const { load } = await relay(t, {}, undefined, undefined, {
+        getTargetLatency: () => 1,
+        loadMaster: async () => null,
+        readText: async url => ({ url, text: ++reads < 6 ? live : AD }),
+        readMedia: async function* () { yield Buffer.concat([packet(0), packet(81000)]); },
+    });
+    const head = (await load()).split('\n').find(line => line.endsWith('/103/0.ts'));
+    assert.equal((await fetch(head)).status, 200);
+    now = 2000;
+    assert.doesNotMatch(await load(), /adsquared|PREFETCH|\/103\//);
+    assert.equal(reads, 6);
+    assert.equal((await fetch(head)).status, 404);
+});
+
 test('long TS segments refill progressively and a repeat at the tail catches the next publication', async t => {
     let now = 0;
     t.mock.method(performance, 'now', () => now);
@@ -1449,6 +1488,18 @@ test('only confirmed ads on the current solo stream drive the indicator', async 
     assert.equal(updates.length, count, 'old sessions and grid tiles cannot light the solo indicator');
 });
 
+test('Linux reports the channel only while the solo player consumes a playlist', async t => {
+    const updates = [];
+    const { result, load, resolve, end } = await relay(t, { main: media(100, 102) }, undefined,
+        status => updates.push(status), { reportStartupChannel: true });
+    await (await resolve('tile')).load();
+    assert.deepEqual(updates, []);
+    await load();
+    assert.deepEqual(updates, [{ serving: true, channel: 'example' }]);
+    end({ stream_id: 'solo', sid: result.sid });
+    assert.deepEqual(updates.at(-1), { serving: false });
+});
+
 test('playback status follows served solo media and ignores stale end calls', async t => {
     const feeds = { main: AD, embed: AD, popout: AD, site: AD };
     const updates = [];
@@ -1783,5 +1834,5 @@ test('the bundled desktop entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 4), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.10', hooks: [] }, {}, null, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '2.1.11', hooks: [] }, {}, null, null]);
 });

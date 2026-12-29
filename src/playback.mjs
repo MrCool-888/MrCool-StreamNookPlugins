@@ -17,6 +17,7 @@ async function startPlaybackServer({
     getTargetLatency,
     onAdStatus = () => {},
     onPlaybackStatus = () => {},
+    reportStartupChannel = false,
 } = {}) {
     const sessions = new Map();
     const cache = new Map();
@@ -67,6 +68,7 @@ async function startPlaybackServer({
         servingSolo = sid;
         lastPlaybackAt = now;
         const status = { serving: sid !== null };
+        if (reportStartupChannel && session) status.channel = session.channel;
         if (handoff) status.handoff = handoff;
         if (earlyDuration) status.earlyDuration = earlyDuration;
         if (wholeDuration) status.wholeDuration = wholeDuration;
@@ -181,6 +183,7 @@ async function startPlaybackServer({
             signal.addEventListener('abort', () => {
                 for (const lane of session.lanes.values()) lane.window.parts?.release();
             }, { once: true });
+            session.channel = channel;
             session.soloId = soloId;
             session.streamId = args.stream_id;
             sessions.set(route, session);

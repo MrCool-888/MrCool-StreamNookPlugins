@@ -32,7 +32,7 @@ function setup(t, options = {}) {
     const originalDocument = globalThis.document;
     globalThis.document = document;
     const startup = mountLiveStart(options.isServing ?? (() => true), options.getTarget ?? (() => 2),
-        options.log ?? (() => {}), options.getEarlyDuration, options.isSplit);
+        options.log ?? (() => {}), options.getEarlyDuration, options.isSplit, options.getChannel);
     t.after(() => {
         if (listeners.size) startup.dispose();
         if (originalDocument === undefined) delete globalThis.document;
@@ -472,4 +472,62 @@ test('a rejected startup placement is never retried and disposal removes all lis
     assert.equal(writes, 1);
     s.startup.dispose();
     assert.equal(s.listeners.size, 0);
+});
+
+function pausedStart(t, channel = 'example', login = 'viewer') {
+    const old = globalThis.window;
+    globalThis.window = { __TAURI_INTERNALS__: { invoke: async () => ({ login }) } };
+    t.after(() => {
+        if (old === undefined) delete globalThis.window;
+        else globalThis.window = old;
+    });
+    let callback, plays = 0;
+    t.mock.method(globalThis, 'setTimeout', (fn, ms) => {
+        assert.equal(ms, 450);
+        callback = fn;
+        return 1;
+    });
+    t.mock.method(globalThis, 'clearTimeout', () => { callback = undefined; });
+    const s = setup(t, { getChannel: () => channel,
+        video: { paused: true, async play() { plays++; } } });
+    return { ...s, tick: async () => {
+        const run = callback;
+        callback = undefined;
+        await run?.();
+        return plays;
+    } };
+}
+
+test('Linux retries a parked fresh source once after the host gate, without seeking', async t => {
+    const s = pausedStart(t);
+    s.emit('canplay');
+    s.emit('seeked');
+    assert.equal(await s.tick(), 1);
+    s.emit('progress');
+    assert.equal(await s.tick(), 1);
+    assert.equal(s.video.currentTime, 24);
+});
+
+for (const reason of ['disabled', 'own channel', 'viewer', 'played', 'replacement', 'disposed', 'VOD', 'short buffer']) {
+    test('Linux paused start leaves playback alone for ' + reason, async t => {
+        const s = pausedStart(t, reason === 'disabled' ? null : 'example', reason === 'own channel' ? 'Example' : 'viewer');
+        s.emit('canplay');
+        if (reason === 'viewer') s.emit('keydown', { isTrusted: true });
+        if (reason === 'played') s.video.played = ranges([[20, 21]]);
+        if (reason === 'replacement') s.video.currentSrc = 'another';
+        if (reason === 'disposed') s.startup.dispose();
+        if (reason === 'VOD') s.video.duration = 100;
+        if (reason === 'short buffer') s.video.buffered = ranges([[23, 25]]);
+        assert.equal(await s.tick(), 0);
+    });
+}
+
+test('a deliberate Linux pause survives a rebuild on the same channel', async t => {
+    const s = pausedStart(t);
+    s.emit('playing');
+    s.emit('keydown', { isTrusted: true });
+    s.emit('pause');
+    s.video.currentSrc = 'rebuilt';
+    s.emit('canplay');
+    assert.equal(await s.tick(), 0);
 });
